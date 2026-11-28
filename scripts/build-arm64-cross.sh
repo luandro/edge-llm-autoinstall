@@ -32,7 +32,12 @@ qemu-aarch64-static -L "$SYSROOT" "$OUT/llama-server" --version 2>&1 | sed -n '1
 qemu-aarch64-static -L "$SYSROOT" "$OUT/whisper-cli" --help 2>&1 | sed -n '1,3p'
 cd "$REPO"
 source scripts/usb-common.sh
-for pair in 'pi4:Qwen3.5-0.8B-Q4_K_M.gguf' 'pi8:Qwen3.5-2B-Q4_K_M.gguf' 'pi16:Qwen3.5-4B-Q4_K_M.gguf'; do
+# Mirror models.tsv for aarch64: all safe profiles except k11. LFM3 entries are
+# included only because the operator approved the LFM-1.0 terms (2026-11-28).
+for pair in 'pi4:Qwen3.5-0.8B-Q4_K_M.gguf' 'pi8:Qwen3.5-2B-Q4_K_M.gguf' \
+            'pi16:Qwen3.5-4B-Q4_K_M.gguf' \
+            'lfm3:LFM3-1.7B-Q4_K_M.gguf' \
+            'lfm3-lora:LFM3-1.7B-harbor-hermes-lora-F16.gguf'; do
   model="${pair#*:}"
   usb_publish "$KIT/portable/aarch64/llm/$model" "$OUT/llama-server" \
     "$CACHE/models/$model" llama-server "$model"
