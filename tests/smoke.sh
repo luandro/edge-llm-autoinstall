@@ -147,3 +147,8 @@ for profile in pi4 pi8 pi16 nuc16; do
   if [[ "$profile" == pi4 ]]; then grep -Fq 'Context:   4096' <<<"$out"; fi
 done
 echo 'PASS: LFM3 Hermes Pi/NUC plans'
+
+# Artifact manifest: read-only, offline checker and its unittest suite.
+python3 -m py_compile scripts/usb_manifest.py tests/test_usb_manifest.py
+python3 -m unittest tests.test_usb_manifest >/dev/null
+echo 'PASS: artifact manifest unittest suite'

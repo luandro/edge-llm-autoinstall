@@ -1,0 +1,162 @@
+{
+  "schema": "edge-llm-artifacts/1",
+  "generated_from": "scripts/usb-build/models.tsv",
+  "note": "Read-only manifest for the offline USB artifact set. sha256 copied from each bundle SHA256SUMS, bytes from stat on the frozen kit, repo/filename/revision from the frozen kit provenance/models.lock. Null means not readable locally; never guess. No absolute kit paths are stored; kit_path is relative to a kit root. This manifest is not yet consumed by v2 scripts.",
+  "profiles": ["pi4", "pi8", "pi16", "nuc16", "k11", "lfm3", "lfm3-lora", "stt"],
+  "artifacts": [
+    {
+      "id": "qwen35-08b-q4",
+      "repo": "unsloth/Qwen3.5-0.8B-GGUF",
+      "filename": "Qwen3.5-0.8B-Q4_K_M.gguf",
+      "revision": "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
+      "sha256": "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+      "bytes": 532517120,
+      "architectures": ["aarch64", "x86_64"],
+      "profiles": ["pi4"],
+      "kit_path": "portable/{arch}/llm/Qwen3.5-0.8B-Q4_K_M.gguf/Qwen3.5-0.8B-Q4_K_M.gguf",
+      "bundle_files": ["llama-server", "Qwen3.5-0.8B-Q4_K_M.gguf"],
+      "pack": "core",
+      "status": "locked",
+      "fallback": "Qwen3.5-2B-Q4_K_M.gguf",
+      "license": {"id": "apache-2.0", "review": "verified"},
+      "evidence": [
+        {"kind": "provenance", "ref": "provenance/models.lock"},
+        {"kind": "checksum", "ref": "portable/{arch}/llm/Qwen3.5-0.8B-Q4_K_M.gguf/SHA256SUMS"}
+      ],
+      "dependencies": [],
+      "standalone_load": true
+    },
+    {
+      "id": "qwen35-2b-q4",
+      "repo": "unsloth/Qwen3.5-2B-GGUF",
+      "filename": "Qwen3.5-2B-Q4_K_M.gguf",
+      "revision": "f6d5376be1edb4d416d56da11e5397a961aca8ae",
+      "sha256": "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+      "bytes": 1280835840,
+      "architectures": ["aarch64", "x86_64"],
+      "profiles": ["pi8"],
+      "kit_path": "portable/{arch}/llm/Qwen3.5-2B-Q4_K_M.gguf/Qwen3.5-2B-Q4_K_M.gguf",
+      "bundle_files": ["llama-server", "Qwen3.5-2B-Q4_K_M.gguf"],
+      "pack": "core",
+      "status": "locked",
+      "fallback": "Qwen3.5-0.8B-Q4_K_M.gguf",
+      "license": {"id": "apache-2.0", "review": "verified"},
+      "evidence": [
+        {"kind": "provenance", "ref": "provenance/models.lock"},
+        {"kind": "checksum", "ref": "portable/{arch}/llm/Qwen3.5-2B-Q4_K_M.gguf/SHA256SUMS"}
+      ],
+      "dependencies": [],
+      "standalone_load": true
+    },
+    {
+      "id": "qwen35-4b-q4",
+      "repo": "ggml-org/Qwen3.5-4B-GGUF",
+      "filename": "Qwen3.5-4B-Q4_K_M.gguf",
+      "revision": "8d43d974efc48399cb58957ad49c8b26bf5a109c",
+      "sha256": "217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14",
+      "bytes": 3032091584,
+      "architectures": ["aarch64", "x86_64"],
+      "profiles": ["pi16", "nuc16"],
+      "kit_path": "portable/{arch}/llm/Qwen3.5-4B-Q4_K_M.gguf/Qwen3.5-4B-Q4_K_M.gguf",
+      "bundle_files": ["llama-server", "Qwen3.5-4B-Q4_K_M.gguf"],
+      "pack": "core",
+      "status": "locked",
+      "fallback": "Qwen3.5-2B-Q4_K_M.gguf",
+      "license": {"id": "apache-2.0", "review": "verified"},
+      "evidence": [
+        {"kind": "provenance", "ref": "provenance/models.lock"},
+        {"kind": "checksum", "ref": "portable/{arch}/llm/Qwen3.5-4B-Q4_K_M.gguf/SHA256SUMS"}
+      ],
+      "dependencies": [],
+      "standalone_load": true
+    },
+    {
+      "id": "gemma-4-e4b-q4",
+      "repo": "unsloth/gemma-4-E4B-it-GGUF",
+      "filename": "gemma-4-E4B-it-Q4_K_M.gguf",
+      "revision": "bfc15c382204943c3a8fff0c750b94ae2364d7a3",
+      "sha256": "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87",
+      "bytes": 4977171584,
+      "architectures": ["x86_64"],
+      "profiles": ["k11"],
+      "kit_path": "portable/{arch}/llm/gemma-4-E4B-it-Q4_K_M.gguf/gemma-4-E4B-it-Q4_K_M.gguf",
+      "bundle_files": ["llama-server", "gemma-4-E4B-it-Q4_K_M.gguf"],
+      "pack": "core",
+      "status": "locked",
+      "fallback": "Qwen3.5-4B-Q4_K_M.gguf",
+      "license": {"id": "apache-2.0", "review": "verified"},
+      "evidence": [
+        {"kind": "provenance", "ref": "provenance/models.lock"},
+        {"kind": "checksum", "ref": "portable/{arch}/llm/gemma-4-E4B-it-Q4_K_M.gguf/SHA256SUMS"}
+      ],
+      "dependencies": [],
+      "standalone_load": true
+    },
+    {
+      "id": "lfm3-17b-q4",
+      "repo": "LiquidAI/LFM3-1.7B-GGUF",
+      "filename": "LFM3-1.7B-Q4_K_M.gguf",
+      "revision": "cd0c74c575b5c416f3011b5b4c298077f26ca8c2",
+      "sha256": "3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4",
+      "bytes": 1099627808,
+      "architectures": ["aarch64", "x86_64"],
+      "profiles": ["lfm3"],
+      "kit_path": "portable/{arch}/llm/LFM3-1.7B-Q4_K_M.gguf/LFM3-1.7B-Q4_K_M.gguf",
+      "bundle_files": ["llama-server", "LFM3-1.7B-Q4_K_M.gguf"],
+      "pack": "optional",
+      "status": "unlocked",
+      "fallback": "Qwen3.5-0.8B-Q4_K_M.gguf",
+      "license": {"id": "lfm-1.0", "review": "pending"},
+      "evidence": [
+        {"kind": "provenance", "ref": "provenance/models.lock"},
+        {"kind": "checksum", "ref": "portable/{arch}/llm/LFM3-1.7B-Q4_K_M.gguf/SHA256SUMS"}
+      ],
+      "dependencies": [],
+      "standalone_load": true
+    },
+    {
+      "id": "lfm3-hermes-lora-f16",
+      "repo": "harness-hub/LFM3-1.7B-hermes-GGUF",
+      "filename": "LFM3-1.7B-harbor-hermes-lora-F16.gguf",
+      "revision": "02e1c45a1e96cb0a802fe3a98146c6ff7b866de9",
+      "sha256": "66f03073ac573cb0e2660ccd49e29bd883a54d1657564d172ecc814334708794",
+      "bytes": 65897536,
+      "architectures": ["aarch64", "x86_64"],
+      "profiles": ["lfm3-lora"],
+      "kit_path": "portable/{arch}/llm/LFM3-1.7B-harbor-hermes-lora-F16.gguf/LFM3-1.7B-harbor-hermes-lora-F16.gguf",
+      "bundle_files": ["llama-server", "LFM3-1.7B-harbor-hermes-lora-F16.gguf"],
+      "pack": "optional",
+      "status": "unlocked",
+      "fallback": "LFM3-1.7B-Q4_K_M.gguf",
+      "license": {"id": "lfm-1.0", "review": "pending"},
+      "evidence": [
+        {"kind": "provenance", "ref": "provenance/models.lock"},
+        {"kind": "checksum", "ref": "portable/{arch}/llm/LFM3-1.7B-harbor-hermes-lora-F16.gguf/SHA256SUMS"}
+      ],
+      "dependencies": ["lfm3-17b-q4"],
+      "standalone_load": false
+    },
+    {
+      "id": "whisper-base",
+      "repo": "ggerganov/whisper.cpp",
+      "filename": "ggml-base.bin",
+      "revision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+      "sha256": "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
+      "bytes": 147951465,
+      "architectures": ["aarch64", "x86_64"],
+      "profiles": ["stt"],
+      "kit_path": "portable/{arch}/stt/ggml-base.bin",
+      "bundle_files": ["whisper-cli", "ggml-base.bin"],
+      "pack": "core",
+      "status": "locked",
+      "fallback": null,
+      "license": {"id": "mit", "review": "verified"},
+      "evidence": [
+        {"kind": "provenance", "ref": "provenance/models.lock"},
+        {"kind": "checksum", "ref": "portable/{arch}/stt/SHA256SUMS"}
+      ],
+      "dependencies": [],
+      "standalone_load": true
+    }
+  ]
+}

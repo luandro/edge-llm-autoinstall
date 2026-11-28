@@ -51,3 +51,14 @@ Preferred: `bash workshop-install.sh --usb /actual/mount --dry-run`, then the sa
 ### Experimental LFM3 Hermes on Pi/NUC (2026-11-28)
 
 New media includes the LFM3 Q4 base and F16 LoRA in separate checksum bundles. Review LFM-1.0 terms before approving preparation. After rebuilding the kit on the laptop, run `bash install.sh --offline --agent-model lfm3-hermes --dry-run`, approve, then repeat without `--dry-run`. Full x86 rehearsal tests base and runtime-adapter text inference, not real tool execution. The existing safe models remain on media, and `--mode safe` restores the prior profile. See [LFM3 profile](LFM3_EDGE_AGENT.md). The full stock Hermes runtime is not made offline by this update.
+
+### Artifact manifest (read-only, offline)
+
+`scripts/usb-build/artifacts.json` is a machine-readable manifest (`edge-llm-artifacts/1`) of the offline artifacts: repo, filename, revision, sha256, bytes, architectures, relative `kit_path`, bundle files, pack, status, fallback, license and dependencies. The `lfm3-hermes-lora-f16` LoRA declares the `lfm3-17b-q4` base as a dependency and is never a standalone model. `scripts/usb_manifest.py` reads it with the Python 3 standard library only; it makes no network calls and writes nothing.
+
+- `python3 scripts/usb_manifest.py validate` checks schema, allowed values and rejects absolute paths, `..` and secret-like keys. It also requires each `kit_path` to end in the artifact's filename inside a bundle directory, a `locked` artifact to record `sha256`, `bytes` and `revision`, and every dependency or fallback to be a standalone artifact that provides all of the artifact's architectures.
+- `python3 scripts/usb_manifest.py tsv` prints the legacy `models.tsv` rows from the manifest.
+- `python3 scripts/usb_manifest.py plan` prints deduped byte totals per architecture and per pack, plus null/unlocked items and license-review-pending items.
+- `python3 scripts/usb_manifest.py verify-kit <kit>` is read-only: it reports present/missing/mismatch/extra per artifact and refuses to write inside the kit or to follow a symlink out of it. A size is checked whenever `bytes` is recorded. `--full-hash` hashes every bundle file, the model included, against `SHA256SUMS`, so an artifact without a manifest `sha256` (`UNLOCKED`) is still checked. Malformed or repeated `SHA256SUMS` lines are mismatches. `EXTRA` covers any undeclared entry in a bundle directory and a bundle directory built for an architecture the artifact does not declare. See `verify-kit --help`.
+
+These commands are read-only and offline; they do not change v2 runtime behavior and no v2 script reads the manifest yet.
