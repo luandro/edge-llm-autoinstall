@@ -210,3 +210,8 @@ Called after the GLM delegation because the installed launcher pinned `glm-5.3-f
 - Local `bash -n`, `py_compile` and `tests/smoke.sh` pass. GitHub CI could not be extended to syntax-check these scripts: the push token lacks `workflow` scope for `.github/workflows/ci.yml`; that change was intentionally dropped, so CI coverage is unchanged.
 
 These close the laptop-side correction backlog at the script/document level. They are **not** executable end-to-end until a verified kit exists again. The repository has since advanced with experimental LFM3 base+adapter models in `scripts/usb-build/models.tsv`; a kit rebuild now additionally requires operator review of the LFM-1.0 terms, so no rebuild was started. Physical-target items remain unchanged: NO-GO without a real device.
+
+## 18. Operator approval (2026-11-28)
+
+- The operator approved the LFM-1.0 terms for the experimental `LFM3-1.7B-Q4_K_M.gguf` base and `LFM3-1.7B-harbor-hermes-lora-F16.gguf` adapter added to `scripts/usb-build/models.tsv`, and authorized rebuilding the USB kit. This is an operator attestation recorded from the session decision; no license text was re-reviewed here.
+- Rebuild target: durable path outside `/tmp`, followed by `scripts/freeze-kit.sh`. Physical-target status is unchanged.
