@@ -125,7 +125,7 @@ while IFS='|' read -r profile repo model; do
     if [[ "$expected_sha" != "-" ]]; then [[ "$(sha256sum "$entry.part" | awk '{print $1}')" == "$expected_sha" ]] || { echo "Upstream LFS digest mismatch $model"; exit 1; }; fi
     # Full GGUFs are >100 MB; LoRA adapters are legitimately much smaller.
     # Keep a nonzero floor so a truncated/empty download still fails closed.
-    local min_bytes=100000000
+    min_bytes=100000000
     [[ "$profile" == lfm3-lora ]] && min_bytes=10000000
     [[ "$(stat -c %s "$entry.part")" -gt "$min_bytes" ]] || { echo "Truncated $model"; exit 1; }
     if [[ "$profile" != stt ]]; then [[ "$(head -c 4 "$entry.part")" == GGUF ]] || exit 1; fi
