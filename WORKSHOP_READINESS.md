@@ -201,3 +201,12 @@ Called after the GLM delegation because the installed launcher pinned `glm-5.3-f
 - A5 must use the isolated binary and record only redacted effective values; raw recursive greps can print credential lines.
 - T1/T2 gates must bind approval to an identified device and kit revision, require full translation/summary quality against fixed references, verify service ownership and post-reboot persistence, and use a Pi-specific run sheet.
 - Cloudflare/OpenRouter stay disabled until cost/privacy approval precedes any live probe.
+
+## 17. Correction backlog implemented after the Codex review (2026-11-28)
+
+- `scripts/verify-no-fallback.sh` — corrected A5: requires both isolated home variables, uses the exact isolated Hermes binary, fails on unreadable config or non-empty fallbacks, reports forbidden route/credential references by name only (never matching lines), enumerates every 8080 listener and rejects non-loopback binds, and verifies the exact local model id. Prints `NO_FALLBACK_OK` with redacted detail.
+- `scripts/freeze-kit.sh` — corrected A3: secret filename/value preflight **before** copying, nonempty expected manifest set, checks each `SHA256SUMS` from its parent directory (no `cd` into a file), identity file for marker/locks/manifests, copies only the kit to a durable destination, re-verifies the copy, and archives only a secret-free metadata tarball. Never archives Hermes homes, profiles or `.env`.
+- `docs/TARGET_EVIDENCE_SHEET.md` — corrected T1/T2: binds approval to device, filesystem, kit/installer revisions, OS/glibc/systemd, free space, all 8080 listeners and WAN state; requires whole-sentence translation, fact-preserving summary/STT scoring, USB-removed and post-reboot checks, and a Pi-specific native run sheet.
+- CI now syntax-checks both new scripts; local `bash -n`, `py_compile` and `tests/smoke.sh` pass.
+
+These close the laptop-side correction backlog at the script/document level. They are **not** executable end-to-end until a verified kit exists again. The repository has since advanced with experimental LFM3 base+adapter models in `scripts/usb-build/models.tsv`; a kit rebuild now additionally requires operator review of the LFM-1.0 terms, so no rebuild was started. Physical-target items remain unchanged: NO-GO without a real device.

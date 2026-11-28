@@ -308,3 +308,7 @@ Read this before A1–A5, O1–O4 or T1–T2. A read-only Codex senior review (j
 - **Q5:** the kit lived under `/tmp` and was cleared by a server restart on 2026-11-28; its embedded checkout was `0f14394` while this plan reviews `0b96287`. Rebuild and freeze a sanitized kit before any target session.
 
 Adopted in the repository: preview-first `START-HERE.txt`, pinned/isolated participant commands, narrowed claims in `WORKSHOP_READINESS.md`, and the evidence-loss record. The rest remains a correction backlog, not completed work.
+
+## Correction backlog status (2026-11-28)
+
+Implemented in the repository: corrected A5 (`scripts/verify-no-fallback.sh`), corrected A3 (`scripts/freeze-kit.sh`) and corrected T1/T2 (`docs/TARGET_EVIDENCE_SHEET.md`), with CI syntax coverage. A1/A2 remain non-gates with unfixed acceptance criteria and require a rebuilt kit plus an operator decision; the experimental LFM3 entries added to `models.tsv` after this plan also require LFM-1.0 terms review before any kit rebuild. No physical-target status changed.
