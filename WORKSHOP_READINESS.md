@@ -215,3 +215,12 @@ These close the laptop-side correction backlog at the script/document level. The
 
 - The operator approved the LFM-1.0 terms for the experimental `LFM3-1.7B-Q4_K_M.gguf` base and `LFM3-1.7B-harbor-hermes-lora-F16.gguf` adapter added to `scripts/usb-build/models.tsv`, and authorized rebuilding the USB kit. This is an operator attestation recorded from the session decision; no license text was re-reviewed here.
 - Rebuild target: durable path outside `/tmp`, followed by `scripts/freeze-kit.sh`. Physical-target status is unchanged.
+
+## 19. Durable kit rebuild and verification (completed 2026-11-28)
+
+- Operator approved LFM-1.0 terms; `scripts/usb-build/models.tsv` now includes LFM3 base and the Hermes LoRA.
+- Rebuilt x86-64 kit into a durable path: `/home/luandro/edge-workshop-kit/edge-llm-usb` (26 GB, six models), marker `a0bfbb6eaf4265dc98ada9275d8bd9f527eebc25`. Two real repairs were needed: intermittent Docker/DNS failures on GitHub fetches (resolved by using `--network host` for the build steps) and `prepare-usb.sh` rejecting a valid 62.84 MB LoRA under the 100 MB full-GGUF floor (now profile-specific, with a 10 MB floor for `lfm3-lora`; the first attempt also used `local` outside a function, fixed immediately). CI green for each fix.
+- ARM64 cross-build reused the exported binaries and published all five aarch64 bundles, including the approved LFM3 base and LoRA; emulated `--version`/`--help` checks passed. This is still not physical Pi validation.
+- `scripts/freeze-kit.sh` froze the kit to `/home/luandro/edge-workshop-kit-archive/`: `FREEZE_OK`, 16 manifests verified on the **copy**, marker matched, `METADATA_OK`, secret preflight clean. This closes the evidence-loss gap from §17/§18.
+- Full x86-64 `--network none` rehearsal against the rebuilt kit: `REHEARSAL_EXIT=0`, `PASS x86_64 full`, 12 answer records (six models × PT summary + EN→PT) and 2 STT records. LFM3 base and LoRA produced correct bounded translations; the earlier 0.8B/2B "Friday at nine" caveat and gemma verbosity remain, as do approximate eSpeak STT transcripts. Human quality verdicts are still required (action A4).
+- Physical-target status is unchanged: CONDITIONAL GO (x86-64), UNVERIFIED/NO-GO (ARM64), NO-GO (physical deployment). The kit is now durable and ready for a target session, but no target hardware has been used.
