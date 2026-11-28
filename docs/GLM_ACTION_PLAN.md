@@ -311,4 +311,4 @@ Adopted in the repository: preview-first `START-HERE.txt`, pinned/isolated parti
 
 ## Correction backlog status (2026-11-28)
 
-Implemented in the repository: corrected A5 (`scripts/verify-no-fallback.sh`), corrected A3 (`scripts/freeze-kit.sh`) and corrected T1/T2 (`docs/TARGET_EVIDENCE_SHEET.md`), with CI syntax coverage. A1/A2 remain non-gates with unfixed acceptance criteria and require a rebuilt kit plus an operator decision; the experimental LFM3 entries added to `models.tsv` after this plan also require LFM-1.0 terms review before any kit rebuild. No physical-target status changed.
+Implemented in the repository: corrected A5 (`scripts/verify-no-fallback.sh`), corrected A3 (`scripts/freeze-kit.sh`) and corrected T1/T2 (`docs/TARGET_EVIDENCE_SHEET.md`), verified locally with `bash -n`, `py_compile` and `tests/smoke.sh`. CI workflow was not changed (push token lacks `workflow` scope). A1/A2 remain non-gates with unfixed acceptance criteria and require a rebuilt kit plus an operator decision; the experimental LFM3 entries added to `models.tsv` after this plan also require LFM-1.0 terms review before any kit rebuild. No physical-target status changed.
