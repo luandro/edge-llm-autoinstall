@@ -123,7 +123,11 @@ while IFS='|' read -r profile repo model; do
     curl -fL --retry 3 -C - -o "$entry.part" "https://huggingface.co/$repo/resolve/$modelrev/$model"
     if (( expected_size > 0 )); then [[ "$(stat -c %s "$entry.part")" == "$expected_size" ]] || { echo "Upstream size mismatch $model"; exit 1; }; fi
     if [[ "$expected_sha" != "-" ]]; then [[ "$(sha256sum "$entry.part" | awk '{print $1}')" == "$expected_sha" ]] || { echo "Upstream LFS digest mismatch $model"; exit 1; }; fi
-    [[ "$(stat -c %s "$entry.part")" -gt 100000000 ]] || { echo "Truncated $model"; exit 1; }
+    # Full GGUFs are >100 MB; LoRA adapters are legitimately much smaller.
+    # Keep a nonzero floor so a truncated/empty download still fails closed.
+    local min_bytes=100000000
+    [[ "$profile" == lfm3-lora ]] && min_bytes=10000000
+    [[ "$(stat -c %s "$entry.part")" -gt "$min_bytes" ]] || { echo "Truncated $model"; exit 1; }
     if [[ "$profile" != stt ]]; then [[ "$(head -c 4 "$entry.part")" == GGUF ]] || exit 1; fi
     mv "$entry.part" "$entry"
     (cd "$(dirname "$entry")" && sha256sum "$model" > "$model.sha256")
