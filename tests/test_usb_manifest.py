@@ -90,25 +90,43 @@ def rehearse_required_models(source):
     .update(), be handed to sorted() and sit on the right of that one
     assertion. Any other use raises, so a model named in a new way fails the
     test instead of being left out of it.
+
+    What comes back is the set as it stands at that assertion. The file is
+    read in source order, and a change to the set written at or after the
+    assertion raises the same way: the rehearsal would go on to use a set
+    that was never checked.
     """
     def unreadable(node, target):
         return AssertionError(f"rehearse.py line {node.lineno}: cannot read how "
                               f"{target!r} is used; extend rehearse_required_models()")
 
     tree = ast.parse(source)
-    asserted = [cmp.comparators[0] for cmp in ast.walk(tree)
-                if isinstance(cmp, ast.Compare) and len(cmp.ops) == 1
-                and isinstance(cmp.ops[0], ast.GtE)
-                and isinstance(cmp.comparators[0], ast.Name)]
-    if len(asserted) != 1:
+    comparisons = [cmp for cmp in ast.walk(tree)
+                   if isinstance(cmp, ast.Compare) and len(cmp.ops) == 1
+                   and isinstance(cmp.ops[0], ast.GtE)
+                   and isinstance(cmp.comparators[0], ast.Name)]
+    if len(comparisons) != 1:
         raise AssertionError(f"rehearse.py: expected one '<dirs> >= <set>' "
-                             f"assertion, found {len(asserted)}")
-    target = asserted[0].id
+                             f"assertion, found {len(comparisons)}")
+    asserted = comparisons[0]
+    target = asserted.comparators[0].id
     strings = {}
     required = []
+    # required as the assertion sees it, taken when the walk reaches it.
+    at_assertion = None
     # id() of every Name node that was understood; the sweep at the end
     # rejects each one that was not.
-    understood = {id(asserted[0])}
+    understood = {id(asserted.comparators[0])}
+
+    def starts(node):
+        # A node with no position of its own is never one handled below.
+        return getattr(node, "lineno", 0), getattr(node, "col_offset", 0)
+
+    def only_before_assertion(node):
+        """Raise unless node is written before the assertion, the only place
+        the set may change."""
+        if starts(node) >= starts(asserted):
+            raise unreadable(node, target)
 
     def text(node):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -122,9 +140,13 @@ def rehearse_required_models(source):
             raise unreadable(node, target)
         return [text(item) for item in node.elts]
 
+    # In source order. ast.walk() alone is breadth-first: inside one compound
+    # statement it reaches the assertion before a change written above it.
     for stmt in tree.body:
-        for node in ast.walk(stmt):
-            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+        for node in sorted(ast.walk(stmt), key=starts):
+            if node is asserted:
+                at_assertion = set(required)
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 # Any other target is left to the sweep, which rejects it if
                 # it names the set.
@@ -132,6 +154,7 @@ def rehearse_required_models(source):
                     continue
                 name = targets[0].id
                 if name == target:
+                    only_before_assertion(node)
                     required[:] = items(node.value)
                     understood.add(id(targets[0]))
                 elif isinstance(node.value, ast.Constant) \
@@ -139,6 +162,7 @@ def rehearse_required_models(source):
                     strings[name] = node.value.value
             elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) \
                     and node.target.id == target:
+                only_before_assertion(node)
                 if not isinstance(node.op, ast.BitOr):
                     raise unreadable(node, target)
                 required.extend(items(node.value))
@@ -146,6 +170,7 @@ def rehearse_required_models(source):
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
                     and isinstance(node.func.value, ast.Name) \
                     and node.func.value.id == target:
+                only_before_assertion(node)
                 method, args = node.func.attr, node.args
                 if method == "add" and len(args) == 1 and not node.keywords:
                     required.append(text(args[0]))
@@ -162,7 +187,22 @@ def rehearse_required_models(source):
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and node.id == target and id(node) not in understood:
             raise unreadable(node, target)
-    return set(required)
+    return at_assertion
+
+
+def rehearsal_source(*before_assertion, after_assertion=()):
+    """rehearse.py as source, with statements inserted at top level around
+    its '<dirs> >= expected' assertion: before_assertion right above it,
+    then after_assertion right below it."""
+    lines = (SCRIPTS / "usb-build" / "rehearse.py").read_text(
+        encoding="utf-8").splitlines(keepends=True)
+    at = next(i for i, line in enumerate(lines)
+              if line.startswith("assert ") and ">= expected" in line)
+
+    def block(statements):
+        return [statement + "\n" for statement in statements]
+    return "".join(lines[:at] + block(before_assertion) + lines[at:at + 1]
+                   + block(after_assertion) + lines[at + 1:])
 
 
 class TestSyncWithLegacyLists(unittest.TestCase):
@@ -188,17 +228,74 @@ class TestSyncWithLegacyLists(unittest.TestCase):
                         if "aarch64" in a["architectures"] and a["filename"].endswith(".gguf")}
         self.assertEqual(aarch64_gguf, expected)
 
+    def assert_manifest_covers(self, source):
+        """Fail unless the manifest holds every model the reader finds in
+        this rehearsal source."""
+        expected = rehearse_required_models(source)
+        self.assertTrue(expected, "failed to read rehearse expected set")
+        manifest_files = {a["filename"] for a in load()["artifacts"]}
+        self.assertTrue(expected <= manifest_files,
+                        f"rehearse expects {expected - manifest_files} missing from manifest")
+
     def test_rehearse_expected_set_is_subset(self):
         # rehearse.py's expected set is the x86_64 superset (base + lfm + gemma).
         # Read as data. Scanning the lines for three known name fragments let
         # a requirement for any other model pass unnoticed.
         source = (SCRIPTS / "usb-build" / "rehearse.py").read_text(encoding="utf-8")
-        expected = rehearse_required_models(source)
-        self.assertTrue(expected, "failed to read rehearse expected set")
-        data = load()
-        manifest_files = {a["filename"] for a in data["artifacts"]}
-        self.assertTrue(expected <= manifest_files,
-                        f"rehearse expects {expected - manifest_files} missing from manifest")
+        self.assert_manifest_covers(source)
+
+    def test_rehearse_set_is_read_as_the_assertion_sees_it(self):
+        # The reader returned the set's last value. A model required at the
+        # assertion and dropped by `expected = {...}` further down was never
+        # held against the manifest: this check passed on the known models
+        # alone.
+        unlisted = "unlisted-model.gguf"
+        known = rehearse_required_models(rehearsal_source())
+        required = rehearsal_source(f'expected.add("{unlisted}")')
+        reassigned = rehearsal_source(f'expected.add("{unlisted}")',
+                                      after_assertion=[f"expected = {known!r}"])
+        self.assertEqual(rehearse_required_models(required), known | {unlisted})
+        # Required at the assertion, it fails the check.
+        with self.assertRaises(AssertionError):
+            self.assert_manifest_covers(required)
+        # Dropped again right after the assertion, it still fails, and the
+        # reader's refusal is why. The reader used to return `known` here.
+        with self.assertRaises(AssertionError) as refused:
+            self.assert_manifest_covers(reassigned)
+        self.assertIn("cannot read how 'expected' is used", str(refused.exception))
+
+    def test_rehearse_set_cannot_change_after_its_assertion(self):
+        # Past the assertion a changed set is one the rehearsal uses without
+        # its having been checked. Each way to change it is refused, at top
+        # level or nested. The check accepts every one of these statements
+        # written above the assertion: they name models the manifest has.
+        for line in ('expected = {"Qwen3.5-0.8B-Q4_K_M.gguf"}',
+                     'expected: set = {"Qwen3.5-0.8B-Q4_K_M.gguf"}',
+                     'expected |= {lfm_base}',
+                     'expected.add(lfm_base)',
+                     'expected.update({lfm_base})',
+                     'if mode == "full":\n    expected.add(lfm_base)',
+                     'def later():\n    expected.add(lfm_base)'):
+            with self.subTest(line=line):
+                self.assert_manifest_covers(rehearsal_source(line))
+                with self.assertRaises(AssertionError):
+                    self.assert_manifest_covers(rehearsal_source(after_assertion=[line]))
+
+    def test_rehearse_reader_orders_changes_as_written_not_as_walked(self):
+        # ast.walk() is breadth-first. Read in that order, this one compound
+        # statement has the assertion reached before the change written above
+        # it, which is then left out, and the change written below it read
+        # before the assertion.
+        source = "\n".join(['expected = {"Qwen3.5-0.8B-Q4_K_M.gguf"}',
+                            'if arch == "x86_64":',
+                            '    if mode == "full":',
+                            '        expected.add("new-model.gguf")',
+                            '    assert {"Qwen3.5-0.8B-Q4_K_M.gguf"} >= expected'])
+        self.assertEqual(rehearse_required_models(source),
+                         {"Qwen3.5-0.8B-Q4_K_M.gguf", "new-model.gguf"})
+        with self.assertRaises(AssertionError):
+            rehearse_required_models(
+                source + '\n    expected = {"Qwen3.5-0.8B-Q4_K_M.gguf"}\n')
 
     def test_rehearse_reader_sees_every_way_of_requiring_a_model(self):
         source = (SCRIPTS / "usb-build" / "rehearse.py").read_text(encoding="utf-8")
@@ -209,7 +306,7 @@ class TestSyncWithLegacyLists(unittest.TestCase):
                             ('expected.update({"other.gguf", lfm_base})', "other.gguf"),
                             ('expected |= {"third.gguf"}', "third.gguf")):
             with self.subTest(line=line):
-                self.assertEqual(rehearse_required_models(source + "\n" + line + "\n"),
+                self.assertEqual(rehearse_required_models(rehearsal_source(line)),
                                  known | {model})
         # A use the reader cannot read fails the test. It never drops the
         # models that use brings in.
@@ -218,7 +315,7 @@ class TestSyncWithLegacyLists(unittest.TestCase):
                      'expected = expected | {"new-model.gguf"}'):
             with self.subTest(line=line):
                 with self.assertRaises(AssertionError):
-                    rehearse_required_models(source + "\n" + line + "\n")
+                    rehearse_required_models(rehearsal_source(line))
 
 
 class TestRejections(unittest.TestCase):
