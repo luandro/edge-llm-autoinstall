@@ -170,3 +170,32 @@ if out="$(python3 scripts/usb_manifest.py v2-rows --manifest "$tmp/bad.json" 2>/
 fi
 [[ -z "$out" ]] || { echo 'FAIL: invalid manifest wrote stdout'; exit 1; }
 echo 'PASS: v2-rows manifest/fallback/fail-closed'
+# Optional K11 research bundle offline checks; no downloads/hardware needed.
+python3 -m py_compile scripts/k11_usb_pack.py scripts/serve_k11_pack.py
+k11_preview="$(python3 scripts/k11_usb_pack.py --dry-run --models bonsai,inkling,qwen)"
+grep -Fq 'Files: 8' <<<"$k11_preview"
+k11_full="$(python3 scripts/k11_usb_pack.py --dry-run --models all)"
+grep -Fq 'Files: 15' <<<"$k11_full"
+if python3 scripts/k11_usb_pack.py --usb "$root" --models twil --yes >/dev/null 2>&1; then
+  echo 'FAIL: TwIL download did not require license acknowledgment'; exit 1
+fi
+python3 scripts/serve_k11_pack.py --dry-run --model inkling-pi > "$tmp/k11-dryrun.txt"
+grep -Fq 'reasoning_effort' "$tmp/k11-dryrun.txt"
+if python3 scripts/serve_k11_pack.py --dry-run --model twil-hermes >/dev/null 2>&1; then
+  echo 'FAIL: TwIL launcher license gate'; exit 1
+fi
+bash prepare-usb.sh --dry-run --include-k11 --k11-models bonsai,inkling,qwen > "$tmp/k11-prepare-plan.txt"
+grep -Fq 'Optional K11 model pack requested' "$tmp/k11-prepare-plan.txt"
+# One fake local checksum fixture validates zero-network verification.
+mkdir -p "$root/extras/k11/models/bonsai/prism-ml/Ternary-Bonsai-2.5-27B-GGUF"
+k11file="$root/extras/k11/models/bonsai/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/Ternary-Bonsai-2.5-27B-Q2_0.gguf"
+printf 'GGUF model test only' > "$k11file"
+sha256sum "$k11file" | cut -d' ' -f1 > "$k11file.sha256"
+printf '%040d\n' 0 > "$k11file.revision"
+python3 scripts/k11_usb_pack.py --usb "$root" --models bonsai --verify-only > "$tmp/k11-verified.txt"
+grep -Fq 'Verified 1 files offline' "$tmp/k11-verified.txt"
+printf 'corruption' >> "$k11file"
+if python3 scripts/k11_usb_pack.py --usb "$root" --models bonsai --verify-only >/dev/null 2>&1; then
+  echo 'FAIL: K11 research pack accepted corrupted file'; exit 1
+fi
+echo 'PASS: K11 addon catalog, preview, license, checksums and corruption rejection'

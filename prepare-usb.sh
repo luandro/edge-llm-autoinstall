@@ -3,18 +3,27 @@
 set -Eeuo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 source scripts/usb-common.sh
-path="" yes=0 dry=0 jobs=2
+path="" yes=0 dry=0 jobs=2 include_k11=0 k11_models="bonsai,inkling,qwen" accept_k11_nc=0
 while (($#)); do
   case "$1" in
     --usb) (($# >= 2)) || exit 2; path="$2"; shift 2 ;;
     --yes) yes=1; shift ;;
     --dry-run) dry=1; shift ;;
     --jobs) (($# >= 2)) || exit 2; jobs="$2"; shift 2 ;;
-    -h|--help) echo 'Usage: bash prepare-usb.sh [--usb /mounted/usb] [--yes] [--dry-run] [--jobs N]'; exit 0 ;;
+    --include-k11) include_k11=1; shift ;;
+    --k11-models) (($# >= 2)) || exit 2; k11_models="$2"; include_k11=1; shift 2 ;;
+    --accept-noncommercial) accept_k11_nc=1; shift ;;
+    -h|--help) echo 'Usage: bash prepare-usb.sh [--usb /mounted/usb] [--yes] [--dry-run] [--jobs N] [--include-k11] [--k11-models bonsai,inkling,qwen,twil|all] [--accept-noncommercial]'; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] && (( jobs <= 8 )) || exit 2
+# Fail before building the base USB if a requested extra pack is license restricted.
+if (( include_k11 && ! accept_k11_nc )); then
+  case ",$k11_models," in
+    ,all,|*,twil,*) echo 'TwIL is NON-COMMERCIAL: use --accept-noncommercial or omit twil from --k11-models.' >&2; exit 2 ;;
+  esac
+fi
 # Capture the complete catalog once, before the preview and before any
 # Docker/mount/write step. The manifest is authoritative; a missing manifest
 # falls back to models.tsv, and an existing-but-invalid manifest fails closed
@@ -28,7 +37,12 @@ printf '%s\n' '# profile|repo|filename'
 while IFS='|' read -r profile repo model _arch; do
   printf '%s|%s|%s\n' "$profile" "$repo" "$model"
 done <<< "$catalog"
-echo 'USB: 128GB recommended; allow ~30GB for models/cache/copies plus build cache on Docker storage. Target glibc >=2.36, 64-bit Linux/systemd. No target machine needed.'
+echo 'USB: base kit uses ~30GB; optional K11 research pack can require ~70GB EXTRA. Prefer >=128GB USB/SSD. Target glibc >=2.36, 64-bit Linux/systemd.'
+if (( include_k11 )); then
+  echo "Optional K11 model pack requested: $k11_models (TwIL requires separate non-commercial acknowledgement)."
+  k11_plan=(--models "$k11_models" --dry-run)
+  python3 scripts/k11_usb_pack.py "${k11_plan[@]}"
+fi
 (( ! dry )) || exit 0
 (( EUID != 0 )) || { echo 'Run as normal user.' >&2; exit 1; }
 for cmd in docker git curl python3 sha256sum findmnt mountpoint; do command -v "$cmd" >/dev/null || { echo "Missing $cmd"; exit 1; }; done
@@ -178,4 +192,10 @@ printf 'Abra a pasta repo-%s.\n1. PRIMEIRO, apenas pré-visualização: bash ins
 printf '%s\n' "$rev" > "$root/.portable-complete.tmp"
 mv "$root/.portable-complete.tmp" "$root/.portable-complete"
 sync
-echo 'Both architectures prepared. Run laptop rehearsal before declaring readiness.'
+if (( include_k11 )); then
+  k11_args=(--usb "$path" --models "$k11_models")
+  (( ! yes )) || k11_args+=(--yes)
+  (( ! accept_k11_nc )) || k11_args+=(--accept-noncommercial)
+  python3 scripts/k11_usb_pack.py "${k11_args[@]}"
+fi
+echo 'Both architectures prepared. Run laptop rehearsal before declaring readiness; the optional K11 model pack requires a compatible target llama.cpp runtime.'

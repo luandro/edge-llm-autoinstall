@@ -1,0 +1,16 @@
+# group|huggingface_repo|filename|kind|license; group files are downloaded on the laptop only
+bonsai|prism-ml/Ternary-Bonsai-2.5-27B-GGUF|Ternary-Bonsai-2.5-27B-Q2_0.gguf|gguf|apache-2.0
+inkling|ggml-org/Inkling-2-Mini-GGUF|Inkling-2-Mini-IQ4_NL.gguf|gguf|apache-2.0
+inkling|harness-hub/Inkling-2-Mini-pi-adapted-preview-GGUF|Inkling-2-Mini-pi-lora-F16.gguf|lora|apache-2.0
+qwen|ggml-org/Qwen3.8-27B-GGUF|Qwen3.8-27B-Q4_K_M.gguf|gguf|apache-2.0
+qwen|harness-hub/Qwen3.8-27B-pi-adapted-GGUF|Qwen3.8-27B-pi-lora-F16.gguf|lora|apache-2.0
+qwen|harness-hub/Qwen3.8-27B-hermes-adapted-GGUF|Qwen3.8-27B-hermes-lora-F16.gguf|lora|apache-2.0
+qwen|harness-hub/Qwen3.8-27B-opencode-adapted-GGUF|Qwen3.8-27B-opencode-lora-F16.gguf|lora|apache-2.0
+qwen|harness-hub/Qwen3.8-27B-super-adapter-GGUF|Qwen3.8-27B-super-adapter-lora-F16.gguf|lora|apache-2.0
+twil|mradermacher/TwIL-8B-GGUF|TwIL-8B.Q8_0.gguf|gguf|webai-noncommercial
+twil|harness-hub/TwIL-8B-pi-GGUF|TwIL-8B-harbor-pi-lora-F16.gguf|lora|webai-noncommercial
+twil|harness-hub/TwIL-8B-hermes-GGUF|TwIL-8B-harbor-hermes-lora-F16.gguf|lora|webai-noncommercial
+twil|harness-hub/TwIL-8B-opencode-GGUF|TwIL-8B-harbor-opencode-lora-F16.gguf|lora|webai-noncommercial
+twil|harness-hub/TwIL-8B-pi|chat_template.jinja|template|webai-noncommercial
+twil|harness-hub/TwIL-8B-hermes|chat_template.jinja|template|webai-noncommercial
+twil|harness-hub/TwIL-8B-opencode|chat_template.jinja|template|webai-noncommercial
