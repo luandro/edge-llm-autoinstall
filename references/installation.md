@@ -72,3 +72,10 @@ For the bounded participant flow prefer `bash workshop-install.sh --usb /actual/
 - Never publish an unauthenticated listener on the internet; local API stays on `127.0.0.1`.
 - Never automatically adjust kernel/swap settings, BIOS, modprobe or GTT/TTM.
 - Do not use the dry-run-only `EDGE_LLM_TEST_PROFILE` to spoof production hardware.
+
+
+## Optional K11 research USB pack (separate from safe installation)
+
+When explicitly requested to test Bonsai 2.5 27B, Inkling 2 Mini pi LoRA, Qwen3.8 harness LoRAs or TwIL-8B, first read `docs/K11_ADAPTED_MODELS.md`. On the preparation laptop run `bash prepare-usb.sh --dry-run --include-k11` and review download size, model licensing and destination. After approval, use `bash prepare-usb.sh --usb /mounted/USB --include-k11` for Bonsai/Inkling/Qwen. TwIL is non-commercial; use `--k11-models all --accept-noncommercial` only with the operator's explicit license acknowledgement. Verify downloaded files with `python3 scripts/k11_usb_pack.py --usb /mounted/USB --models bonsai,inkling,qwen --verify-only` (or `--models all` after TwIL was actually included).
+
+On the target K11, `python3 scripts/serve_k11_pack.py --usb /mounted/USB --model bonsai` runs one verified model with a **pre-existing compatible llama-server**, foreground on localhost port 8081; this is not part of the main offline safe-install service. No Vulkan build is shipped specifically for the K11 in the base portable kit. Check `llama-server --list-devices`, Mesa RADV and GTT; refuse memory-unsafe full GPU offload, use partial `--gpu-layers 16` if appropriate. Record prefill/decode, total agent task latency, memory, temperatures and tool-call accuracy. No automatic BIOS/kernel tuning.
