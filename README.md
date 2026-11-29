@@ -85,6 +85,8 @@ python3 scripts/serve_k11_pack.py --usb /media/$USER/WORKSHOP \
 
 **Full reference:** [K11 model pack, reproducible AMD tuning matrix, source links and limitations](docs/K11_ADAPTED_MODELS.md). These are *research extras*, not new automatic installer modes. The current `--offline` installation path remains for the safe portable models.
 
+**Agent handoff:** [K11 Bonsai compatibility, USB hardening and repository audit — prioritized PR plan](docs/AGENT_HANDOFF_K11_REPOSITORY_HARDENING.md) · [Issue #6: physical Radeon 780M validation](https://github.com/luandro/edge-llm-autoinstall/issues/6).
+
 ## Use as a Hermes Agent skill
 
 Install the skill **on the machine running Hermes** (not on every target device):
