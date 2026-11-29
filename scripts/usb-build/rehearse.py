@@ -35,6 +35,27 @@ def stt_model(arch, rows):
                 if _profile == "stt" and arch in arch_csv.split(","))
 
 
+def lfm_base_model(arch, rows):
+    """The LFM base bundle filename for one architecture, or None.
+
+    Derived from the catalog's ``lfm3`` row for arch, never a hardcoded
+    literal, so the rehearsal and the manifest cannot drift.
+    """
+    return next((filename for profile, _repo, filename, arch_csv in rows
+                 if profile == "lfm3" and arch in arch_csv.split(",")), None)
+
+
+def lfm_adapter_model(arch, rows):
+    """The LFM LoRA adapter filename for one architecture, or None.
+
+    Derived from the catalog's ``lfm3-lora`` row for arch. A catalog that
+    restricts the adapter to one architecture yields None for the other, so
+    the caller never verifies or loads an adapter the kit does not ship.
+    """
+    return next((filename for profile, _repo, filename, arch_csv in rows
+                 if profile == "lfm3-lora" and arch in arch_csv.split(",")), None)
+
+
 def verify(directory, names):
     found = {}
     for line in (directory / "SHA256SUMS").read_text().splitlines():
@@ -103,16 +124,27 @@ def infer(binary, model, work, adapter=None):
                 proc.wait()
 
 
-def main():
-    arch, mode = sys.argv[1:]
-    root = pathlib.Path("/kit/portable") / arch
+def main(argv=None, root=None, rows=None):
+    # argv/root/rows default to the script invocation, the frozen kit and the
+    # catalog loader, so the rehearsal behaves exactly as before. The test
+    # passes a temporary kit and a synthetic catalog to drive the real loop.
+    if argv is None:
+        argv = sys.argv[1:]
+    arch, mode = argv
+    if root is None:
+        root = pathlib.Path("/kit/portable") / arch
     # Derive the expected LLM bundles and the STT filename from the catalog rows
     # for this architecture, instead of a hardcoded set.
-    rows = load_v2_rows()
+    if rows is None:
+        rows = load_v2_rows()
     expected = required_models(arch, rows)
     stt = stt_model(arch, rows)
-    lfm_base = "LFM3-1.7B-Q4_K_M.gguf"
-    lfm_adapter = "LFM3-1.7B-harbor-hermes-lora-F16.gguf"
+    # Derive the LFM base and adapter filenames from the catalog rows for this
+    # architecture. A catalog that ships the adapter on one architecture only
+    # yields None here for the other, so the adapter is neither verified nor
+    # loaded where the kit does not contain it.
+    lfm_base = lfm_base_model(arch, rows)
+    lfm_adapter = lfm_adapter_model(arch, rows)
     assert {p.name for p in (root / "llm").iterdir() if p.is_dir()} >= expected
     with tempfile.TemporaryDirectory() as d:
         work = pathlib.Path(d)
@@ -125,7 +157,7 @@ def main():
                 continue
             if mode == "full" or (mode == "small" and "0.8B" in model):
                 infer(binary, bundle / model, work)
-                if model == lfm_base:
+                if model == lfm_base and lfm_adapter in expected:
                     verify(root / "llm" / lfm_adapter, ["llama-server", lfm_adapter])
                     infer(binary, bundle / model, work, root / "llm" / lfm_adapter / lfm_adapter)
         bundle = root / "stt"

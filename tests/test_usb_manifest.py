@@ -1298,6 +1298,90 @@ class TestVerifyKitFixture(unittest.TestCase):
                                           "recorded in manifest", out)
 
 
+class TestRehearseAdapterGating(unittest.TestCase):
+    """The rehearsal must not verify or load the LFM adapter where the catalog
+    does not ship it for the requested architecture.
+
+    A catalog that restricts the adapter to x86_64 while keeping its base on
+    both architectures used to pass validation, yet the ``full`` rehearsal
+    still verified and loaded the adapter on aarch64 and failed on a kit that
+    contains exactly the declared artifacts. The adapter is now derived from
+    the catalog rows per architecture and gated on membership in ``expected``.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "portable"
+        # A catalog whose LFM adapter is x86_64-only, base on both arches.
+        self.rows = [
+            ("lfm3", "LiquidAI/LFM3-1.7B-GGUF",
+             "LFM3-1.7B-Q4_K_M.gguf", "aarch64,x86_64"),
+            ("lfm3-lora", "harness-hub/LFM3-1.7B-hermes-GGUF",
+             "LFM3-1.7B-harbor-hermes-lora-F16.gguf", "x86_64"),
+            ("stt", "ggerganov/whisper.cpp", "ggml-base.bin", "aarch64,x86_64"),
+        ]
+
+    def _kit(self, arch):
+        """A kit tree with an llm bundle dir per expected model and an stt dir."""
+        base = self.root / arch
+        for model in rehearse.required_models(arch, self.rows):
+            (base / "llm" / model).mkdir(parents=True, exist_ok=True)
+        (base / "stt").mkdir(parents=True, exist_ok=True)
+        return base
+
+    def _run(self, arch):
+        """Drive the real rehearsal loop with mocked side effects.
+
+        Returns (verify_calls, infer_calls) restricted to the LLM bundles: the
+        (bundle, names) verify was called with and the (binary, model, work[,
+        adapter]) infer was called with. No real binary, checksum or sample
+        file is touched, and the STT bundle verify is excluded.
+        """
+        root = self._kit(arch)
+        verify_calls, infer_calls = [], []
+        with unittest.mock.patch.object(rehearse, "verify",
+                                        side_effect=lambda b, n: verify_calls.append((b, n))), \
+                unittest.mock.patch.object(rehearse, "infer",
+                                           side_effect=lambda *a, **k: infer_calls.append(a)), \
+                unittest.mock.patch.object(rehearse, "copied",
+                                           side_effect=lambda src, dst: str(dst)), \
+                unittest.mock.patch.object(rehearse, "run",
+                                           side_effect=lambda *a, **k: "stub"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rehearse.main([arch, "full"], root=root, rows=self.rows)
+        llm_verifies = [(b, n) for b, n in verify_calls if b.parent.name == "llm"]
+        return llm_verifies, infer_calls
+
+    def test_aarch64_does_not_verify_or_load_the_adapter(self):
+        verify_calls, infer_calls = self._run("aarch64")
+        adapter = "LFM3-1.7B-harbor-hermes-lora-F16.gguf"
+        base = "LFM3-1.7B-Q4_K_M.gguf"
+        # The adapter is never verified on aarch64.
+        self.assertNotIn(adapter, [n for _b, names in verify_calls for n in names])
+        # The base is verified and inferred, but never paired with an adapter.
+        verified = {n for _b, names in verify_calls for n in names}
+        self.assertEqual(verified, {"llama-server", base})
+        self.assertEqual(len(infer_calls), 1)
+        self.assertEqual(len(infer_calls[0]), 3)  # (binary, model, work), no adapter
+
+    def test_x86_64_still_performs_paired_base_and_adapter_inference(self):
+        verify_calls, infer_calls = self._run("x86_64")
+        adapter = "LFM3-1.7B-harbor-hermes-lora-F16.gguf"
+        base = "LFM3-1.7B-Q4_K_M.gguf"
+        # The adapter is verified on x86_64.
+        verified = {n for _b, names in verify_calls for n in names}
+        self.assertIn(adapter, verified)
+        self.assertIn(base, verified)
+        # Exactly one inference is paired with the adapter (4 args), and it is
+        # the base model that carries it.
+        paired = [c for c in infer_calls if len(c) == 4]
+        self.assertEqual(len(paired), 1)
+        _binary, model, _work, adapter_path = paired[0]
+        self.assertEqual(Path(model).name, base)
+        self.assertEqual(Path(adapter_path).name, adapter)
+
+
 class TestCliHelp(unittest.TestCase):
     def test_full_hash_help_names_the_sha256sums_check(self):
         # --full-hash checks each file against its SHA256SUMS entry; it does
