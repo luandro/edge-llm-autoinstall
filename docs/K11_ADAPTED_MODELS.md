@@ -63,8 +63,12 @@ The second command rehearses the **base safe portable kit**, not GPU Vulkan infe
 
 **Prerequisite:** recent upstream llama.cpp compiled with `-DGGML_VULKAN=ON`, Mesa **RADV**, compatible glibc and access to the model USB. A laptop's portable kit builds generic CPU-only binaries; **it does not install a Vulkan-optimized K11 server**. The K11 model launcher uses an existing compatible server in `~/.local/share/edge-llm/src/llama.cpp/build-vulkan/bin/llama-server`, `/usr/local/bin/llama-server` or PATH, or accepts `--server /path`.
 
+**Runtime compatibility is enforced, not assumed.** Ternary Bonsai 2.5 `Q2_0` needs upstream llama.cpp **b11556+** for Hadamard/FWHT support; an older binary can emit plausible-looking garbage instead of failing. Before serving, the launcher reads the binary's build (`version: bNNNNN`), validates the model's GGUF header and refuses a gated model when the build is too old **or cannot be determined**. If the version cannot be read, `--self-test` proves the model loads and answers on an isolated loopback port instead. `--preflight` runs every check and exits without launching. `--dry-run` still touches nothing: no model, no GPU, no network.
+
 ```bash
 python3 scripts/serve_k11_pack.py --dry-run --model bonsai
+python3 scripts/serve_k11_pack.py --usb /media/$USER/WORKSHOP --model bonsai --preflight
+python3 scripts/serve_k11_pack.py --usb /media/$USER/WORKSHOP --model bonsai --self-test
 python3 scripts/serve_k11_pack.py --usb /media/$USER/WORKSHOP --model bonsai
 
 # Adapter experiments. The default port 8081 avoids the existing local edge-llm service.

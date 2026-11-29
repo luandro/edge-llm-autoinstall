@@ -171,7 +171,7 @@ fi
 [[ -z "$out" ]] || { echo 'FAIL: invalid manifest wrote stdout'; exit 1; }
 echo 'PASS: v2-rows manifest/fallback/fail-closed'
 # Optional K11 research bundle offline checks; no downloads/hardware needed.
-python3 -m py_compile scripts/k11_usb_pack.py scripts/serve_k11_pack.py
+python3 -m py_compile scripts/k11_usb_pack.py scripts/serve_k11_pack.py scripts/k11_runtime.py
 k11_preview="$(python3 scripts/k11_usb_pack.py --dry-run --models bonsai,inkling,qwen)"
 grep -Fq 'Files: 8' <<<"$k11_preview"
 k11_full="$(python3 scripts/k11_usb_pack.py --dry-run --models all)"
@@ -184,6 +184,31 @@ grep -Fq 'reasoning_effort' "$tmp/k11-dryrun.txt"
 if python3 scripts/serve_k11_pack.py --dry-run --model twil-hermes >/dev/null 2>&1; then
   echo 'FAIL: TwIL launcher license gate'; exit 1
 fi
+# A dry run must not probe the runtime or the model: an absent binary and a
+# missing USB still only print the plan.
+python3 scripts/serve_k11_pack.py --dry-run --model bonsai --server /nonexistent/llama-server > "$tmp/k11-dryrun-bonsai.txt"
+grep -Fq 'K11 model: bonsai' "$tmp/k11-dryrun-bonsai.txt"
+if grep -Fq 'llama-server:' "$tmp/k11-dryrun-bonsai.txt"; then
+  echo 'FAIL: dry run probed the runtime'; exit 1
+fi
+# Bonsai 2.5 Q2_0 needs llama.cpp b11556+: an old or unreadable runtime must
+# fail closed, never serve a model whose format it cannot handle.
+mkdir -p "$tmp/k11bin"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "version: b11000 (abc)"\n' > "$tmp/k11bin/llama-server-old"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "llama-server"\n' > "$tmp/k11bin/llama-server-unknown"
+chmod +x "$tmp/k11bin/llama-server-old" "$tmp/k11bin/llama-server-unknown"
+k11model="$root/extras/k11/models/bonsai/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/Ternary-Bonsai-2.5-27B-Q2_0.gguf"
+mkdir -p "$(dirname "$k11model")"
+printf 'GGUF\x03\x00\x00\x00' > "$k11model"
+head -c 256 /dev/zero >> "$k11model"
+sha256sum "$k11model" | cut -d' ' -f1 > "$k11model.sha256"
+if python3 scripts/serve_k11_pack.py --usb "$root" --model bonsai --server "$tmp/k11bin/llama-server-old" >/dev/null 2>&1; then
+  echo 'FAIL: old llama.cpp accepted for Bonsai Q2_0'; exit 1
+fi
+if python3 scripts/serve_k11_pack.py --usb "$root" --model bonsai --server "$tmp/k11bin/llama-server-unknown" >/dev/null 2>&1; then
+  echo 'FAIL: unknown llama.cpp version accepted for Bonsai Q2_0'; exit 1
+fi
+echo 'PASS: K11 runtime preflight fails closed on old/unknown llama.cpp'
 bash prepare-usb.sh --dry-run --include-k11 --k11-models bonsai,inkling,qwen > "$tmp/k11-prepare-plan.txt"
 grep -Fq 'Optional K11 model pack requested' "$tmp/k11-prepare-plan.txt"
 # One fake local checksum fixture validates zero-network verification.

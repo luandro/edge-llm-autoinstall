@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 
+import k11_runtime
+
 HOME = Path.home()
 MODELS = {
     "bonsai": ("bonsai", "prism-ml/Ternary-Bonsai-2.5-27B-GGUF", "Ternary-Bonsai-2.5-27B-Q2_0.gguf", "", "", ""),
@@ -68,6 +70,12 @@ def main():
     p.add_argument("--context", type=int, default=8192)
     p.add_argument("--port", type=int, default=8081)
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--preflight", action="store_true",
+                   help="check the runtime, model files and flags, then exit "
+                        "without launching or changing any service")
+    p.add_argument("--self-test", action="store_true",
+                   help="prove the model loads and answers on this binary; "
+                        "needed when the llama.cpp version cannot be read")
     p.add_argument("--accept-noncommercial", action="store_true")
     args = p.parse_args()
     if args.context < 512 or args.context > 65536 or args.gpu_layers < 0 or not 1024 < args.port <= 65535:
@@ -82,12 +90,24 @@ def main():
     base = pack / base_repo / base_name
     adapter = pack / adapter_repo / adapter_name if adapter_name else None
     template = pack / template_repo / "chat_template.jinja" if template_repo else None
+    # --dry-run must not touch the model, the GPU or the network: it only
+    # prints the plan. Every probe below is behind not args.dry_run.
     if not args.dry_run:
         if sys.platform != "linux" or os.uname().machine != "x86_64":
             stop("Target launcher supports Linux x86-64 only")
         for file in (base, adapter, template):
             if file:
                 check_file(file)
+        # Fail closed on a model file that is not a readable GGUF, and show
+        # any ternary/Hadamard markers so the operator sees the real format.
+        try:
+            print("[k11-run] " + k11_runtime.check_model_file(group, base), flush=True)
+        except k11_runtime.PreflightError as exc:
+            stop(str(exc))
+        if adapter is not None and not adapter.is_file():
+            stop(f"Adapter is missing: {adapter}")
+        if template is not None and not template.is_file():
+            stop(f"Chat template is missing: {template}")
     binary = args.server
     if not binary:
         candidates = [
@@ -99,6 +119,24 @@ def main():
     if not binary and not args.dry_run:
         stop("Build upstream llama.cpp Vulkan/RADV or pass --server /path/to/llama-server")
     binary = binary or "llama-server"
+    if not args.dry_run:
+        # Prove the runtime supports this model's format before serving.
+        # An unreadable version is a refusal for a gated group, never a guess.
+        build = k11_runtime.probe_version(binary)
+        label = f"b{build}" if build else "unknown"
+        print(f"[k11-run] llama-server: {binary} ({label})", flush=True)
+        try:
+            k11_runtime.require_build(group, build)
+        except k11_runtime.PreflightError as exc:
+            if not args.self_test:
+                stop(str(exc))
+            # The version could not be proven: fall back to an isolated
+            # capability test that proves the model loads and answers.
+            try:
+                print("[k11-run] " + k11_runtime.self_test(binary, base, group),
+                      flush=True)
+            except k11_runtime.PreflightError as test_exc:
+                stop(str(test_exc))
     layers = args.gpu_layers
     if args.backend == "cpu":
         layers = 0
@@ -141,6 +179,10 @@ def main():
         cmd.extend(["--min-p", "0"])
     print(f"K11 model: {args.model} | GPU layers: {layers} | context: {args.context} | http://127.0.0.1:{args.port}/v1", flush=True)
     print("Launch:", " ".join(shlex_quote(arg) for arg in cmd), flush=True)
+    if args.preflight:
+        # Everything above is verified; stop before exec so no service starts.
+        print("[k11-run] preflight OK; not launching (--preflight)", flush=True)
+        return
     if not args.dry_run:
         os.execv(binary, cmd)
 
