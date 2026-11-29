@@ -37,6 +37,7 @@ import json
 import os
 import pathlib
 import re
+import stat
 import sys
 
 SCHEMA = "edge-llm-artifacts/1"
@@ -877,6 +878,9 @@ def _quantization(filename):
 
 KIT_MARKER = ".portable-complete"
 KIT_REVISION_RE = re.compile(r"[0-9a-f]{7,40}")
+# The marker is a single short hex line. Read only this many bytes so a
+# special file (a FIFO, a device) can never block or flood the run.
+KIT_MARKER_MAX = 256
 
 
 def _kit_revision(kit):
@@ -884,17 +888,40 @@ def _kit_revision(kit):
 
     A missing, empty or non-hex marker is a corrupt kit: the inventory must
     not be published against an unidentified tree.
+
+    The marker is proven to resolve inside the kit and to be a regular file
+    before it is read, so a symlink pointing out of the tree (for example at
+    a private key) is never followed and a FIFO or device is never opened.
+    Only a bounded prefix is read and its contents are never echoed: a
+    non-hex marker is reported by name alone.
     """
     marker = kit / KIT_MARKER
+    # Fail closed on a symlink that leaves the kit, a loop, or a path that
+    # cannot be resolved, exactly as the bundle paths are checked.
+    escape = _within_or_none(kit, marker)
+    if escape is not None:
+        _fail(f"kit marker {KIT_MARKER} leaves the kit or cannot be resolved")
+    # lstat() does not follow a link: refuse anything that is not a plain
+    # regular file (a symlink, FIFO, device or directory) before reading.
     try:
-        text = marker.read_text(encoding="utf-8")
+        st = os.lstat(marker)
     except OSError as exc:
-        _fail(f"cannot read kit marker {marker}: {exc}")
-    except UnicodeDecodeError as exc:
-        _fail(f"kit marker {marker} is not valid UTF-8: {exc}")
+        _fail(f"cannot inspect kit marker {KIT_MARKER}: {exc}")
+    if not stat.S_ISREG(st.st_mode):
+        _fail(f"kit marker {KIT_MARKER} is not a regular file")
+    try:
+        with open(marker, "rb") as handle:
+            raw = handle.read(KIT_MARKER_MAX)
+    except OSError as exc:
+        _fail(f"cannot read kit marker {KIT_MARKER}: {exc}")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        _fail(f"kit marker {KIT_MARKER} is not valid UTF-8")
     revision = text.strip()
     if not KIT_REVISION_RE.fullmatch(revision):
-        _fail(f"kit marker {marker} is not a hex revision: {revision!r}")
+        # The contents are never echoed: a corrupt marker could hold anything.
+        _fail(f"kit marker {KIT_MARKER} is not a hex revision")
     return revision
 
 
@@ -910,8 +937,15 @@ def _generation_date(override):
             seconds = int(epoch)
         except ValueError:
             _fail(f"SOURCE_DATE_EPOCH is not an integer: {epoch!r}")
-        return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).date().isoformat()
-    return datetime.date.today().isoformat()
+        # A huge value raises OverflowError/OSError/ValueError from
+        # fromtimestamp(); fail closed instead of crashing with a traceback.
+        try:
+            moment = datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            _fail(f"SOURCE_DATE_EPOCH is out of range: {epoch!r}")
+        return moment.date().isoformat()
+    # Today, in UTC, to match the --date help text.
+    return datetime.datetime.now(datetime.timezone.utc).date().isoformat()
 
 
 def _inventory_row(kit, art, arch):
@@ -949,6 +983,14 @@ def _inventory_row(kit, art, arch):
         actual_bytes = model_path.stat().st_size
         if art["bytes"] is not None and actual_bytes != art["bytes"]:
             problems.append("bytes")
+        # A row is only OK when the model file's own bytes hash to the
+        # declared digest. Comparing the manifest digest with the SHA256SUMS
+        # record alone would accept a same-size replacement whose contents
+        # were swapped, so the file itself is hashed here. This makes OK mean
+        # verified, not merely "the two records agree".
+        if not problems and art["sha256"] is not None:
+            if _sha256_file(model_path) != art["sha256"]:
+                problems.append("content")
 
     if "missing" in problems:
         status = "MISSING"
@@ -1036,13 +1078,20 @@ def cmd_inventory(args):
     mismatched = [(aid, arch) for aid, arch, why in problems if "missing" not in why]
     unlocked = [a["id"] for a in artifacts if a["sha256"] is None]
 
-    lfm3 = [aid for aid in ("lfm3-17b-q4", "lfm3-hermes-lora-f16")
-            if all(rows.get((aid, arch), {}).get("status") == "OK"
-                   for arch in ARCHES)]
-    delta = ("LFM3 base + Hermes LoRA are present"
-             if len(lfm3) == 2 else
-             "LFM3 base + Hermes LoRA are NOT both present")
-    delta += "; no new models were added in PR1-PR3."
+    # The delta is derived from the inventory inputs alone: which declared
+    # artifacts are verified (OK) on every architecture they declare, and
+    # which are not. No PR history is inferred; the manifest and the kit are
+    # the only sources, so a custom manifest yields its own delta.
+    fully_ok = [a["id"] for a in artifacts
+                if all(rows.get((a["id"], arch), {}).get("status") == "OK"
+                       for arch in a["architectures"])]
+    not_fully_ok = [a["id"] for a in artifacts if a["id"] not in fully_ok]
+    delta = (f"{len(fully_ok)} of {len(artifacts)} declared artifacts are "
+             f"verified (OK) on every architecture they declare")
+    if fully_ok:
+        delta += ": " + ", ".join(fully_ok)
+    if not_fully_ok:
+        delta += f"; not fully verified: {', '.join(not_fully_ok)}"
 
     out = []
     out.append("# USB artifact inventory")
@@ -1051,10 +1100,12 @@ def cmd_inventory(args):
     out.append("")
     out.append(f"- Kit revision (`.portable-complete`): `{revision}`")
     out.append(f"- Manifest schema: `{data['schema']}`")
-    out.append(f"- Manifest source revision: `{data.get('generated_from')}`")
+    out.append(f"- Manifest source (`generated_from`): `{_md(data.get('generated_from'))}`")
     out.append(f"- Manifest artifacts: {len(artifacts)}")
     out.append("- Read-only: generated from the manifest and the kit files; "
-               "no value is inferred.")
+               "no value is inferred. A status of OK means the model file was "
+               "hashed and matches the declared sha256, not merely that the "
+               "checksum record and size agree.")
     out.append("")
     for arch in ARCHES:
         out.append(f"## {arch}")

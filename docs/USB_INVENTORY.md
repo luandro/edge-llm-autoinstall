@@ -4,9 +4,9 @@ Generated: 2026-11-29
 
 - Kit revision (`.portable-complete`): `a0bfbb6eaf4265dc98ada9275d8bd9f527eebc25`
 - Manifest schema: `edge-llm-artifacts/1`
-- Manifest source revision: `scripts/usb-build/models.tsv`
+- Manifest source (`generated_from`): `scripts/usb-build/models.tsv`
 - Manifest artifacts: 7
-- Read-only: generated from the manifest and the kit files; no value is inferred.
+- Read-only: generated from the manifest and the kit files; no value is inferred. A status of OK means the model file was hashed and matches the declared sha256, not merely that the checksum record and size agree.
 
 ## aarch64
 
@@ -49,4 +49,4 @@ Generated: 2026-11-29
 
 ## Delta
 
-- LFM3 base + Hermes LoRA are present; no new models were added in PR1-PR3.
+- 7 of 7 declared artifacts are verified (OK) on every architecture they declare: qwen35-08b-q4, qwen35-2b-q4, qwen35-4b-q4, gemma-4-e4b-q4, lfm3-17b-q4, lfm3-hermes-lora-f16, whisper-base
