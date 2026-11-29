@@ -2,6 +2,8 @@
 
 Updated 2026-11-29. Target: **GMKtec K11, Ryzen 9 8945HS (8C/16T), Radeon 780M (gfx1103), 32 GB DDR5-4800, Linux**. These models are **optional experiments**. Default safe `install.sh` profiles remain unchanged.
 
+> **Additional repo audit (2026-11-29):** [K11 reusable benchmark projects and Strix Halo Bonsai lessons](K11_REUSE_BENCHMARK_REPOS.md) identifies a **different Bonsai model/checkpoint** used in the `gfx1151` DSpark release. Its prebuilt runtime, draft head and 2.06× speed-up must not be treated as compatible or measured on our `gfx1103` / 32 GB K11. It also ranks repeatable 780M benchmarking/router repositories to reuse before investing in custom AMD kernels.
+
 ## What is actually downloadable
 
 | Pack group | File(s) on USB | Approx. base size | Intended use | Caveats |
