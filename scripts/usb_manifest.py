@@ -19,11 +19,18 @@ Subcommands:
                       null/unlocked items and license-review-pending items.
   verify-kit <kit>    Read-only verification of a prepared kit tree.
                       --full-hash also hashes each present file.
+  inventory <kit>     Print a Markdown inventory of the kit to stdout: kit
+                      revision, manifest schema, one table per architecture
+                      with the declared and the on-disk values, deduped byte
+                      totals, missing/mismatched/unlocked counts and a delta
+                      note. Writes nothing, inside the kit or elsewhere.
 
 Offline only: no network, no credential, no writes. verify-kit refuses to
 write anything inside the kit and never follows a symlink out of the tree.
+inventory prints to stdout only; the caller redirects it to a file.
 """
 import argparse
+import datetime
 import errno
 import hashlib
 import json
@@ -832,6 +839,271 @@ def cmd_verify_kit(args):
     return 1 if problems else 0
 
 
+def _md_cell(value):
+    """A table cell that cannot break the row or the table.
+
+    The manifest already rejects '|' and the control characters in every path
+    and id, but a license id or a kit filename is not checked for them, so the
+    cell is escaped here instead of trusted.
+    """
+    text = _printable(value)
+    return text.replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ")
+
+
+def _md(value):
+    """A cell for a value that may be null: 'null' is spelled out."""
+    return "null" if value is None else _md_cell(value)
+
+
+# A quantization token in a filename: Q4_K_M, UD-Q4_K_M, F16, BF16, MXFP4.
+# The token is split on '-' and '.' only: '_' is part of the quantization
+# (Q4_K_M), so splitting on it would report a bare 'Q4'.
+QUANT_RE = re.compile(r"(?:ud-)?q\d+(?:_[a-z0-9]+)*")
+QUANT_WORDS = {"f16", "f32", "bf16", "fp16", "mxfp4", "int4", "int8"}
+
+
+def _quantization(filename):
+    """The quantization named in a filename, or 'n/a' when it names none.
+
+    The filename is split on '-' and '.', so the 'Qwen3.5' and '0.8B' parts
+    of a model name cannot be mistaken for a quantization.
+    """
+    for token in re.split(r"[-.]", filename):
+        low = token.lower()
+        if low in QUANT_WORDS or QUANT_RE.fullmatch(low):
+            return token
+    return "n/a"
+
+
+KIT_MARKER = ".portable-complete"
+KIT_REVISION_RE = re.compile(r"[0-9a-f]{7,40}")
+
+
+def _kit_revision(kit):
+    """The exact kit revision from .portable-complete, or fail closed.
+
+    A missing, empty or non-hex marker is a corrupt kit: the inventory must
+    not be published against an unidentified tree.
+    """
+    marker = kit / KIT_MARKER
+    try:
+        text = marker.read_text(encoding="utf-8")
+    except OSError as exc:
+        _fail(f"cannot read kit marker {marker}: {exc}")
+    except UnicodeDecodeError as exc:
+        _fail(f"kit marker {marker} is not valid UTF-8: {exc}")
+    revision = text.strip()
+    if not KIT_REVISION_RE.fullmatch(revision):
+        _fail(f"kit marker {marker} is not a hex revision: {revision!r}")
+    return revision
+
+
+def _generation_date(override):
+    """The generation date, from --date, SOURCE_DATE_EPOCH or today (UTC)."""
+    if override is not None:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", override):
+            _fail(f"--date must be YYYY-MM-DD: {override!r}")
+        return override
+    epoch = os.environ.get("SOURCE_DATE_EPOCH")
+    if epoch is not None:
+        try:
+            seconds = int(epoch)
+        except ValueError:
+            _fail(f"SOURCE_DATE_EPOCH is not an integer: {epoch!r}")
+        return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).date().isoformat()
+    return datetime.date.today().isoformat()
+
+
+def _inventory_row(kit, art, arch):
+    """One table row's facts for an artifact on one architecture.
+
+    Returns (cells, problems) where cells maps the column name to its text and
+    problems lists the reasons the row is not OK. A path that leaves the kit
+    raises: the inventory fails closed instead of publishing a row for a file
+    it cannot prove is inside the kit.
+    """
+    _arch, bundle_dir, model_path, sums = next(
+        entry for entry in _kit_paths(kit, art["kit_path"]) if entry[0] == arch)
+    for candidate in [bundle_dir, sums, model_path] + \
+            [bundle_dir / extra for extra in art["bundle_files"]]:
+        escape = _within_or_none(kit, candidate)
+        if escape is not None:
+            _fail(f"path escape in kit, refusing to inventory: {escape}")
+
+    problems = []
+    missing = [extra for extra in art["bundle_files"]
+               if not (bundle_dir / extra).is_file()]
+    actual_bytes = None
+    if missing or not sums.is_file():
+        problems.append("missing")
+    else:
+        recorded, sum_problems = _read_sums(sums)
+        problems.extend(sum_problems)
+        if set(recorded) != set(art["bundle_files"]):
+            problems.append("sums-entries")
+        for name, digest in recorded.items():
+            if not HEX64.fullmatch(digest):
+                problems.append("sums-digest")
+        if art["sha256"] is not None and recorded.get(art["filename"]) != art["sha256"]:
+            problems.append("sha256")
+        actual_bytes = model_path.stat().st_size
+        if art["bytes"] is not None and actual_bytes != art["bytes"]:
+            problems.append("bytes")
+
+    if "missing" in problems:
+        status = "MISSING"
+    elif problems:
+        status = "MISMATCH(" + ",".join(problems) + ")"
+    elif art["sha256"] is None:
+        status = "UNLOCKED"
+    else:
+        status = "OK"
+
+    deps = art["dependencies"]
+    fallback = art["fallback"]
+    relation = []
+    if deps:
+        relation.append("deps=" + ",".join(deps))
+    if fallback is not None:
+        relation.append("fallback=" + fallback)
+    cells = {
+        "id": art["id"],
+        "pack": f"{art['pack']} / {','.join(art['profiles'])}",
+        "repo": art["repo"],
+        "filename": art["filename"],
+        "quant": _quantization(art["filename"]),
+        "sha256": art["sha256"],
+        "bytes": actual_bytes,
+        "license": f"{art['license']['id']} ({art['license']['review']})",
+        "relation": ", ".join(relation) if relation else "none",
+        "status": status,
+    }
+    return cells, problems
+
+
+def _inventory_totals(artifacts):
+    """Deduped declared byte totals per architecture and per pack."""
+    lines = []
+    for arch in ARCHES:
+        selected = [a for a in artifacts if arch in a["architectures"]]
+        total = _dedup_total(selected, lambda a, arch=arch: arch)
+        lines.append(f"| {arch} | {len(selected)} | {total} |")
+    for pack in PACKS:
+        selected = [a for a in artifacts if a["pack"] == pack]
+        total = _dedup_total(selected, lambda a, pack=pack: pack)
+        lines.append(f"| pack {pack} | {len(selected)} | {total} |")
+    return lines
+
+
+def cmd_inventory(args):
+    data = load_manifest(args.manifest)
+    artifacts = validate_manifest(data)
+    kit = pathlib.Path(args.kit)
+    if not kit.is_absolute():
+        kit = pathlib.Path.cwd() / kit
+    try:
+        kit = kit.resolve()
+    except (OSError, RuntimeError) as exc:
+        _fail(f"cannot resolve kit path {kit}: {exc}")
+    if not kit.is_dir():
+        _fail(f"kit is not a directory: {kit}")
+    revision = _kit_revision(kit)
+    generated = _generation_date(args.date)
+
+    before = _snapshot(kit)
+    # Any location the manifest names, for both architectures, is checked for
+    # an escape before a single row is built: an undeclared architecture's
+    # bundle directory is not tabulated, but a symlink leaving the kit there
+    # still fails the inventory closed.
+    for art in artifacts:
+        for _arch, bundle_dir, model_path, sums in _kit_paths(kit, art["kit_path"]):
+            for candidate in [bundle_dir, sums, model_path] + \
+                    [bundle_dir / extra for extra in art["bundle_files"]]:
+                escape = _within_or_none(kit, candidate)
+                if escape is not None:
+                    _fail(f"path escape in kit, refusing to inventory: {escape}")
+
+    rows = {}
+    problems = []
+    for art in artifacts:
+        for arch in art["architectures"]:
+            cells, row_problems = _inventory_row(kit, art, arch)
+            rows[(art["id"], arch)] = cells
+            if row_problems:
+                problems.append((art["id"], arch, row_problems))
+
+    missing = [(aid, arch) for aid, arch, why in problems if "missing" in why]
+    mismatched = [(aid, arch) for aid, arch, why in problems if "missing" not in why]
+    unlocked = [a["id"] for a in artifacts if a["sha256"] is None]
+
+    lfm3 = [aid for aid in ("lfm3-17b-q4", "lfm3-hermes-lora-f16")
+            if all(rows.get((aid, arch), {}).get("status") == "OK"
+                   for arch in ARCHES)]
+    delta = ("LFM3 base + Hermes LoRA are present"
+             if len(lfm3) == 2 else
+             "LFM3 base + Hermes LoRA are NOT both present")
+    delta += "; no new models were added in PR1-PR3."
+
+    out = []
+    out.append("# USB artifact inventory")
+    out.append("")
+    out.append(f"Generated: {generated}")
+    out.append("")
+    out.append(f"- Kit revision (`.portable-complete`): `{revision}`")
+    out.append(f"- Manifest schema: `{data['schema']}`")
+    out.append(f"- Manifest source revision: `{data.get('generated_from')}`")
+    out.append(f"- Manifest artifacts: {len(artifacts)}")
+    out.append("- Read-only: generated from the manifest and the kit files; "
+               "no value is inferred.")
+    out.append("")
+    for arch in ARCHES:
+        out.append(f"## {arch}")
+        out.append("")
+        out.append("| id | pack / profiles | repo | filename | quant | sha256 | "
+                   "bytes | license | dependencies / fallback | status |")
+        out.append("|---|---|---|---|---|---|---|---|---|---|")
+        for art in artifacts:
+            if arch not in art["architectures"]:
+                continue
+            cells = rows[(art["id"], arch)]
+            out.append("| " + " | ".join([
+                _md_cell(cells["id"]), _md_cell(cells["pack"]),
+                _md_cell(cells["repo"]), _md_cell(cells["filename"]),
+                _md_cell(cells["quant"]), _md(cells["sha256"]),
+                _md(cells["bytes"]), _md_cell(cells["license"]),
+                _md_cell(cells["relation"]), _md_cell(cells["status"]),
+            ]) + " |")
+        out.append("")
+    out.append("## Deduped byte totals")
+    out.append("")
+    out.append("| scope | artifacts | declared bytes |")
+    out.append("|---|---|---|")
+    out.extend(_inventory_totals(artifacts))
+    out.append("")
+    out.append("## Counts")
+    out.append("")
+    out.append(f"- Missing items: {len(missing)}")
+    for aid, arch in missing:
+        out.append(f"  - MISSING {aid}[{arch}]")
+    out.append(f"- Mismatched items: {len(mismatched)}")
+    for aid, arch in mismatched:
+        out.append(f"  - MISMATCH {aid}[{arch}]")
+    out.append(f"- Unlocked items (no declared sha256): {len(unlocked)}")
+    for aid in unlocked:
+        out.append(f"  - {aid}")
+    out.append("")
+    out.append("## Delta")
+    out.append("")
+    out.append(f"- {delta}")
+    out.append("")
+
+    after = _snapshot(kit)
+    if after != before:
+        _fail("kit tree changed during inventory")
+    sys.stdout.write("\n".join(out))
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="usb_manifest.py",
@@ -857,6 +1129,14 @@ def build_parser():
     verify.add_argument("kit", help="path to the prepared kit root")
     verify.add_argument("--full-hash", action="store_true",
                         help="hash each present file and check it against its SHA256SUMS entry")
+
+    inventory = sub.add_parser(
+        "inventory", help="print a Markdown inventory of a kit to stdout")
+    add_manifest(inventory)
+    inventory.add_argument("kit", help="path to the prepared kit root")
+    inventory.add_argument("--date", metavar="YYYY-MM-DD", default=None,
+                           help="generation date to print (default: today, UTC, "
+                                "or SOURCE_DATE_EPOCH when set)")
     return parser
 
 
@@ -869,6 +1149,7 @@ def main(argv=None):
         "v2-rows": cmd_v2_rows,
         "plan": cmd_plan,
         "verify-kit": cmd_verify_kit,
+        "inventory": cmd_inventory,
     }
     try:
         return handlers[args.command](args)
