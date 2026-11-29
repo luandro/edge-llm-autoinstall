@@ -18,6 +18,12 @@ while (($#)); do
   esac
 done
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] && (( jobs <= 8 )) || exit 2
+# Fail before building the base USB if a requested extra pack is license restricted.
+if (( include_k11 && ! accept_k11_nc )); then
+  case ",$k11_models," in
+    ,all,|*,twil,*) echo 'TwIL is NON-COMMERCIAL: use --accept-noncommercial or omit twil from --k11-models.' >&2; exit 2 ;;
+  esac
+fi
 echo 'Plan: build linux/amd64 + linux/arm64 generic CPU binaries in Debian Bookworm containers; download all safe models, experimental LFM3 Hermes base+adapter (LFM-1.0; review terms before approval), and Whisper base; save pinned revisions, checksums, samples and Git snapshot.'
 cat scripts/usb-build/models.tsv
 echo 'USB: base kit uses ~30GB; optional K11 research pack can require ~70GB EXTRA. Prefer >=128GB USB/SSD. Target glibc >=2.36, 64-bit Linux/systemd.'
