@@ -102,11 +102,15 @@ def main():
     layers = args.gpu_layers
     if args.backend == "cpu":
         layers = 0
-    elif args.backend == "auto" and shutil.which("vulkaninfo"):
-        result = subprocess.run(["vulkaninfo", "--summary"], text=True, capture_output=True, timeout=20)
-        if "RADV" not in result.stdout.upper() + result.stderr.upper():
-            print("[k11-run] RADV not detected; CPU fallback (GPU layers=0)", file=sys.stderr)
+    elif args.backend == "auto":
+        if not shutil.which("vulkaninfo"):
+            print("[k11-run] Vulkan inspection unavailable; CPU fallback (GPU layers=0)", file=sys.stderr)
             layers = 0
+        else:
+            result = subprocess.run(["vulkaninfo", "--summary"], text=True, capture_output=True, timeout=20)
+            if "RADV" not in (result.stdout + result.stderr).upper():
+                print("[k11-run] RADV not detected; CPU fallback (GPU layers=0)", file=sys.stderr)
+                layers = 0
     elif args.backend == "vulkan" and not args.dry_run:
         result = subprocess.run(["vulkaninfo", "--summary"], text=True, capture_output=True, timeout=20) if shutil.which("vulkaninfo") else None
         if not result or "RADV" not in result.stdout.upper() + result.stderr.upper():
