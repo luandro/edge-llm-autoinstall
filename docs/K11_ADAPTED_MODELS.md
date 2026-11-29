@@ -1,5 +1,8 @@
 # K11: Agentic models, offline USB pack and Radeon 780M tuning
 
+
+**New cross-hardware research:** [Which Strix Halo Bonsai optimizations transfer to Radeon 780M; format/version guards and reproducible K11 trials](K11_TERNARY_780M.md). The gfx1151 prebuilt runtime is not a drop-in K11 build, and Bonsai 2.5 Q2_0 requires upstream llama.cpp b11556+.
+
 Updated 2026-11-29. Target: **GMKtec K11, Ryzen 9 8945HS (8C/16T), Radeon 780M (gfx1103), 32 GB DDR5-4800, Linux**. These models are **optional experiments**. Default safe `install.sh` profiles remain unchanged.
 
 > **Additional repo audit (2026-11-29):** [K11 reusable benchmark projects and Strix Halo Bonsai lessons](K11_REUSE_BENCHMARK_REPOS.md) identifies a **different Bonsai model/checkpoint** used in the `gfx1151` DSpark release. Its prebuilt runtime, draft head and 2.06× speed-up must not be treated as compatible or measured on our `gfx1103` / 32 GB K11. It also ranks repeatable 780M benchmarking/router repositories to reuse before investing in custom AMD kernels.
