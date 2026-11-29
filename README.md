@@ -36,6 +36,51 @@ bash install-stt.sh
 
 Automatic USB detection, explicit --usb PATH, strict --offline and --online bypass are supported. USB v2 includes both architectures, all safe weights plus experimental LFM3 base and adapter, pinned revisions, SHA256, multilingual Whisper CLI, synthetic samples and a reviewed Hermes bootstrap script (Hermes itself still needs WAN). No target downloads/build; requires 64-bit Linux/systemd and glibc >=2.36. Laptop rehearsal uses offline containers; real hardware validation pending. [Workshop guide, Hermes cloud providers, acceptance gates](docs/WORKSHOP_USB.md).
 
+## Optional GMKtec K11 agent-model USB pack
+
+**New, opt-in** offline research models for the K11 (Ryzen 8945HS + Radeon 780M). This does **not** alter the normal Raspberry Pi/NUC USB image or any `install.sh --mode safe|best` defaults.
+
+| Model / adapter | USB content | Role | Current evidence |
+| --- | --- | --- | --- |
+| [Bonsai 2.5 27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) | **Q2_0 7.67 GB** stock llama.cpp GGUF | Tool calling, local coding | Publisher shows strong agentic scores; **no K11 Vulkan benchmark**. 5.99 GB PTQ1_0 requires specialized support and is *not* the USB default. |
+| [Inkling 2 Mini pi-adapted](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted-preview-GGUF) | IQ4_NL base (~17.6 GB) + **27 MB GGUF LoRA** | Coding in the pi harness | Publisher reported fewer turns/tokens under BF16; **IQ4 + LoRA not re-evaluated**. |
+| [Qwen3.8 27B harness adapters](https://huggingface.co/collections/harness-hub/qwen38-27b-harness-adapters) | Q4_K_M base (~19 GB) + pi, Hermes, OpenCode and super LoRAs | Harness-specific coding and comparison | Base Q4 is slow on 780M due to DDR5 bandwidth; LoRA evaluations used BF16 and do not guarantee Q4 results. |
+| [TwIL-8B harness adapters](https://huggingface.co/collections/harness-hub/twil-8b-harness-adapters) | TwIL Q8_0 base + 3 LoRAs and their separate templates | Lightweight Hermes/pi/OpenCode agents | **webAI NON-COMMERCIAL license**. No llama.cpp/AMD re-evaluation; Hermes tasks originally assumed ≥64K context. |
+
+### Prepare the USB on your laptop
+
+```bash
+bash prepare-usb.sh --dry-run --include-k11
+bash prepare-usb.sh --usb /media/$USER/WORKSHOP --include-k11
+# To additionally include non-commercial TwIL-8B:
+bash prepare-usb.sh --usb /media/$USER/WORKSHOP \
+  --include-k11 --k11-models all --accept-noncommercial
+
+# Verify the optional pack without network:
+python3 scripts/k11_usb_pack.py --usb /media/$USER/WORKSHOP \
+  --models all --verify-only
+```
+
+**Use a 128 GB or larger USB/SSD.** This is an additional ~70 GB research pack. `--include-k11` defaults to Bonsai, Inkling and Qwen; TwIL requires explicit `--k11-models all --accept-noncommercial`. The downloader locks HF commit revisions, verifies available Hub LFS SHA256/size, and saves local file checksums. Downloading the pack **does not make Vulkan GPU binaries portable** or activate a new model in the existing systemd service.
+
+### Run from prepared USB on K11
+
+The K11 requires a **compatible locally installed upstream llama.cpp server**, preferably Vulkan/Mesa RADV. The launcher checks each base/LoRA/template hash, runs on `127.0.0.1:8081` (leaves the existing `:8080` service alone), and makes **no** kernel/BIOS/GTT changes.
+
+```bash
+python3 scripts/serve_k11_pack.py --dry-run --model bonsai
+python3 scripts/serve_k11_pack.py --usb /media/$USER/WORKSHOP --model bonsai
+python3 scripts/serve_k11_pack.py --usb /media/$USER/WORKSHOP --model inkling-pi
+python3 scripts/serve_k11_pack.py --usb /media/$USER/WORKSHOP \
+  --model qwen-hermes --gpu-layers 16
+python3 scripts/serve_k11_pack.py --usb /media/$USER/WORKSHOP \
+  --model twil-hermes --accept-noncommercial
+```
+
+**Radeon 780M baseline:** latest upstream llama.cpp + Mesa **RADV**; validate dual-channel DDR5, GPU-addressable GTT and thermals; start with 8 physical CPU threads, 8K context, `-ub 256`, flash attention on, Q8 K/V cache, one slot, and full GPU offload only if memory permits. Do **not** apply CUDA/ROCm hacks, GRUB/GTT tuning or MTP spec decoding automatically. Real performance and agent task completion must be measured on the actual K11.
+
+**Full reference:** [K11 model pack, reproducible AMD tuning matrix, source links and limitations](docs/K11_ADAPTED_MODELS.md). These are *research extras*, not new automatic installer modes. The current `--offline` installation path remains for the safe portable models.
+
 ## Use as a Hermes Agent skill
 
 Install the skill **on the machine running Hermes** (not on every target device):
