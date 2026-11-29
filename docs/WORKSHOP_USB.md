@@ -62,3 +62,20 @@ New media includes the LFM3 Q4 base and F16 LoRA in separate checksum bundles. R
 - `python3 scripts/usb_manifest.py verify-kit <kit>` is read-only: it reports present/missing/mismatch/extra per artifact and refuses to write inside the kit or to follow a symlink out of it. A size is checked whenever `bytes` is recorded. `--full-hash` hashes every bundle file, the model included, against `SHA256SUMS`, so an artifact without a manifest `sha256` (`UNLOCKED`) is still checked. Malformed or repeated `SHA256SUMS` lines are mismatches. `EXTRA` covers any undeclared entry in a bundle directory and a bundle directory built for an architecture the artifact does not declare. See `verify-kit --help`.
 
 These commands are read-only and offline; they do not change v2 runtime behavior and no v2 script reads the manifest yet.
+
+
+## Optional K11 Radeon 780M research model pack (not required for workshops)
+
+The default USB remains a safe CPU-only Pi/NUC/K11 workshop kit. **Only if explicitly requested**, prepare extra large K11 models from the laptop:
+
+```bash
+bash prepare-usb.sh --dry-run --include-k11
+bash prepare-usb.sh --usb /media/$USER/WORKSHOP --include-k11
+# Include TwIL-8B only with non-commercial license acknowledgement:
+bash prepare-usb.sh --usb /media/$USER/WORKSHOP --include-k11 \
+  --k11-models all --accept-noncommercial
+python3 scripts/k11_usb_pack.py --usb /media/$USER/WORKSHOP \
+  --models all --verify-only  # only if all four groups were downloaded
+```
+
+The optional model pack needs roughly 70 GB **in addition to** base kit; use a larger 128 GB+ USB/SSD. Files live under `extras/k11/models`, with revision locks, per-file SHA256 and provenance index. Only the base safe kit is covered by the Docker x86/ARM offline rehearsal; use the extra pack's `--verify-only` to verify file integrity, not GPU compatibility. No automatic boot firmware, Vulkan/ROCm installation or K11 GPU binary is included. With an already compatible target-side llama-server, run `python3 scripts/serve_k11_pack.py --usb /mounted/USB --model bonsai`. For variants, licenses, LoRA dependencies and context/GTT checks, see [K11 adapted models](K11_ADAPTED_MODELS.md).
