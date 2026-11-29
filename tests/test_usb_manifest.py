@@ -1387,8 +1387,7 @@ class TestConsumerEntryPoints(unittest.TestCase):
         # source: an identical preview proves the entry point's TSV fallback
         # works, not that both runs read the checked-in manifest.
         stub = self._stub_commands()
-        manifest_stage = self._stage("manifest", MANIFEST,
-                                     SCRIPTS / "usb-build" / "models.tsv")
+        manifest_stage = self._stage("manifest", MANIFEST, None)
         manifest_run = self._run_prepare(manifest_stage, stub)
         self.assertEqual(manifest_run.returncode, 0, manifest_run.stderr)
         fallback_stage = self._stage("fallback", None,
