@@ -10,14 +10,25 @@ import tempfile
 import time
 import urllib.request
 
+# The container mounts the repo at /repo, so this file's parent is
+# /repo/scripts/usb-build and the loader lives in /repo/scripts. Import it
+# without writing bytecode into the read-only mount.
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+from usb_manifest import load_v2_rows  # noqa: E402
+
 arch, mode = sys.argv[1:]
 root = pathlib.Path("/kit/portable") / arch
-expected = {"Qwen3.5-0.8B-Q4_K_M.gguf", "Qwen3.5-2B-Q4_K_M.gguf", "Qwen3.5-4B-Q4_K_M.gguf"}
+# Derive the expected LLM bundles and the STT filename from the catalog rows
+# for this architecture, instead of a hardcoded set. A non-STT row is an LLM
+# bundle; the STT row names the Whisper model.
+rows = load_v2_rows()
+expected = {filename for _profile, _repo, filename, arch_csv in rows
+            if _profile != "stt" and arch in arch_csv.split(",")}
+stt_model = next(filename for _profile, _repo, filename, arch_csv in rows
+                 if _profile == "stt" and arch in arch_csv.split(","))
 lfm_base = "LFM3-1.7B-Q4_K_M.gguf"
 lfm_adapter = "LFM3-1.7B-harbor-hermes-lora-F16.gguf"
-expected.update({lfm_base, lfm_adapter})
-if arch == "x86_64":
-    expected.add("gemma-4-E4B-it-Q4_K_M.gguf")
 assert {p.name for p in (root / "llm").iterdir() if p.is_dir()} >= expected
 def verify(directory, names):
     found = {}
@@ -94,13 +105,13 @@ with tempfile.TemporaryDirectory() as d:
                 verify(root / "llm" / lfm_adapter, ["llama-server", lfm_adapter])
                 infer(binary, bundle / model, work, root / "llm" / lfm_adapter / lfm_adapter)
     bundle = root / "stt"
-    verify(bundle, ["whisper-cli", "ggml-base.bin"])
+    verify(bundle, ["whisper-cli", stt_model])
     binary = copied(bundle / "whisper-cli", work / "whisper-cli")
     run([binary,"--help"])
     if mode != "version":
         for language in ["pt","en"]:
             start = time.monotonic()
-            result = run([binary,"-m",str(bundle/"ggml-base.bin"),"-f",f"/kit/samples/sample-{language}.wav",
+            result = run([binary,"-m",str(bundle/stt_model),"-f",f"/kit/samples/sample-{language}.wav",
                           "-l",language,"-t","2"], timeout=600)
             print(json.dumps({"stt":language,"elapsed_s":round(time.monotonic()-start,2),"output":result[-2500:]},ensure_ascii=False),flush=True)
     print(f"PASS {arch} {mode}: binary/manifest checks; inspect any inference outputs for quality. Not physical target validation.",flush=True)

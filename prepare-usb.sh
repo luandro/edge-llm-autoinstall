@@ -15,8 +15,19 @@ while (($#)); do
   esac
 done
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] && (( jobs <= 8 )) || exit 2
+# Capture the complete catalog once, before the preview and before any
+# Docker/mount/write step. The manifest is authoritative; a missing manifest
+# falls back to models.tsv, and an existing-but-invalid manifest fails closed
+# here (nonzero) instead of publishing the wrong set.
+if ! catalog="$(python3 scripts/usb_manifest.py v2-rows)"; then
+  echo 'Could not read the artifact catalog (manifest or models.tsv).' >&2
+  exit 1
+fi
 echo 'Plan: build linux/amd64 + linux/arm64 generic CPU binaries in Debian Bookworm containers; download all safe models, experimental LFM3 Hermes base+adapter (LFM-1.0; review terms before approval), and Whisper base; save pinned revisions, checksums, samples and Git snapshot.'
-cat scripts/usb-build/models.tsv
+printf '%s\n' '# profile|repo|filename'
+while IFS='|' read -r profile repo model _arch; do
+  printf '%s|%s|%s\n' "$profile" "$repo" "$model"
+done <<< "$catalog"
 echo 'USB: 128GB recommended; allow ~30GB for models/cache/copies plus build cache on Docker storage. Target glibc >=2.36, 64-bit Linux/systemd. No target machine needed.'
 (( ! dry )) || exit 0
 (( EUID != 0 )) || { echo 'Run as normal user.' >&2; exit 1; }
@@ -106,8 +117,8 @@ for platform in amd64 arm64; do
     --load -t "edge-usb-rehearsal:$platform" scripts/usb-build
 done
 # Download one copy per exact upstream file, using immutable model revision and curl resume.
-while IFS='|' read -r profile repo model; do
-  [[ "$profile" != \#* && -n "$profile" ]] || continue
+while IFS='|' read -r profile repo model arch_csv; do
+  [[ -n "$profile" ]] || continue
   entry="$cache/models/$model"
   if [[ ! -f "$entry.revision" ]]; then
     curl -fsSL --retry 3 "https://huggingface.co/api/models/$repo" |
@@ -134,16 +145,17 @@ while IFS='|' read -r profile repo model; do
   fi
   (cd "$(dirname "$entry")" && sha256sum --strict -c "$model.sha256")
   printf '%s|%s|%s|%s\n' "$profile" "$repo" "$modelrev" "$model" >> "$tmp/models.lock"
-  for arch in x86_64 aarch64; do
-    # x86 gets all LLMs for rehearsal; ARM gets Pi models only.
-    [[ "$arch" != aarch64 || "$profile" != k11 ]] || continue
+  # Publish to each architecture the catalog row declares. k11 is x86_64-only;
+  # every other current row applies to both.
+  IFS=',' read -ra arch_list <<< "$arch_csv"
+  for arch in "${arch_list[@]}"; do
     if [[ "$profile" == stt ]]; then
       usb_publish "$root/portable/$arch/stt" "$cache/bin-$arch/whisper-cli" "$entry" whisper-cli "$model"
     else
       usb_publish "$root/portable/$arch/llm/$model" "$cache/bin-$arch/llama-server" "$entry" llama-server "$model"
     fi
   done
-done < scripts/usb-build/models.tsv
+done <<< "$catalog"
 cp "$tmp/models.lock" "$root/provenance/models.lock"
 # Cache official bootstrap script for review; full Hermes install still requires WAN.
 mkdir -p "$root/hermes"

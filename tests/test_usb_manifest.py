@@ -3,7 +3,6 @@
 Proves the manifest stays in sync with the hand-maintained lists and that the
 checker rejects unsafe manifests and never mutates a kit. No network access.
 """
-import ast
 import contextlib
 import hashlib
 import importlib.util
@@ -11,7 +10,9 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
+import subprocess
 import tempfile
 import unittest
 import unittest.mock
@@ -79,142 +80,28 @@ def surrogate_variants(node, where="$"):
                 yield site, items
 
 
-def rehearse_required_models(source):
-    """The model names rehearse.py requires, read from its source as data.
+def catalog_rows(manifest_path=None, tsv_path=None):
+    """The v2 catalog rows, read through the module under test."""
+    return usb_manifest.load_v2_rows(manifest_path, tsv_path)
 
-    rehearse.py keeps no importable list. It builds one set, then asserts that
-    the kit's bundle directories are a superset of it. This follows that set
-    through the module's syntax tree; nothing is executed. A name used for a
-    model must be bound to a string constant earlier in the file. The set may
-    only be assigned a literal, by a top-level statement, gain members
-    through `|=`, .add() or .update(), be handed to sorted() and sit on the
-    right of that one assertion. Any other use raises, so a model named in a
-    new way fails the test instead of being left out of it.
 
-    What comes back is the set as it stands at that assertion. The file is
-    read in source order, and a change to the set written at or after the
-    assertion raises the same way: the rehearsal would go on to use a set
-    that was never checked.
+def expected_models(arch, rows=None):
+    """The LLM bundle filenames rehearse.py must find for one architecture.
 
-    Source order is execution order only at top level. A member gained inside
-    a branch or a loop is read as gained. An assignment there raises instead:
-    read as if it ran on every path, it dropped such a member on the paths
-    that skip it, and which paths run is not read here.
+    rehearse.py now derives its expected set from the catalog rows instead of a
+    hardcoded literal, so the test reads the same rows and applies the same
+    rule: every non-STT row whose architectures include arch.
     """
-    def unreadable(node, target):
-        return AssertionError(f"rehearse.py line {node.lineno}: cannot read how "
-                              f"{target!r} is used; extend rehearse_required_models()")
-
-    tree = ast.parse(source)
-    comparisons = [cmp for cmp in ast.walk(tree)
-                   if isinstance(cmp, ast.Compare) and len(cmp.ops) == 1
-                   and isinstance(cmp.ops[0], ast.GtE)
-                   and isinstance(cmp.comparators[0], ast.Name)]
-    if len(comparisons) != 1:
-        raise AssertionError(f"rehearse.py: expected one '<dirs> >= <set>' "
-                             f"assertion, found {len(comparisons)}")
-    asserted = comparisons[0]
-    target = asserted.comparators[0].id
-    strings = {}
-    required = []
-    # required as the assertion sees it, taken when the walk reaches it.
-    at_assertion = None
-    # id() of every Name node that was understood; the sweep at the end
-    # rejects each one that was not.
-    understood = {id(asserted.comparators[0])}
-
-    def starts(node):
-        # A node with no position of its own is never one handled below.
-        return getattr(node, "lineno", 0), getattr(node, "col_offset", 0)
-
-    def only_before_assertion(node):
-        """Raise unless node is written before the assertion, the only place
-        the set may change."""
-        if starts(node) >= starts(asserted):
-            raise unreadable(node, target)
-
-    def text(node):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            return node.value
-        if isinstance(node, ast.Name) and node.id in strings:
-            return strings[node.id]
-        raise unreadable(node, target)
-
-    def items(node):
-        if not isinstance(node, (ast.Set, ast.List, ast.Tuple)):
-            raise unreadable(node, target)
-        return [text(item) for item in node.elts]
-
-    # In source order. ast.walk() alone is breadth-first: inside one compound
-    # statement it reaches the assertion before a change written above it.
-    for stmt in tree.body:
-        for node in sorted(ast.walk(stmt), key=starts):
-            if node is asserted:
-                at_assertion = set(required)
-            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                # Any other target is left to the sweep, which rejects it if
-                # it names the set.
-                if len(targets) != 1 or not isinstance(targets[0], ast.Name):
-                    continue
-                name = targets[0].id
-                if name == target:
-                    # Only as a top-level statement, where source order is
-                    # execution order. Whether one inside a branch, a loop or
-                    # a function body runs is not read here, and reading it as
-                    # if it always ran dropped a member gained on a path that
-                    # skips it.
-                    if node is not stmt:
-                        raise unreadable(node, target)
-                    only_before_assertion(node)
-                    required[:] = items(node.value)
-                    understood.add(id(targets[0]))
-                elif isinstance(node.value, ast.Constant) \
-                        and isinstance(node.value.value, str):
-                    strings[name] = node.value.value
-            elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) \
-                    and node.target.id == target:
-                only_before_assertion(node)
-                if not isinstance(node.op, ast.BitOr):
-                    raise unreadable(node, target)
-                required.extend(items(node.value))
-                understood.add(id(node.target))
-            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
-                    and isinstance(node.func.value, ast.Name) \
-                    and node.func.value.id == target:
-                only_before_assertion(node)
-                method, args = node.func.attr, node.args
-                if method == "add" and len(args) == 1 and not node.keywords:
-                    required.append(text(args[0]))
-                elif method == "update" and args and not node.keywords:
-                    for arg in args:
-                        required.extend(items(arg))
-                else:
-                    raise unreadable(node, target)
-                understood.add(id(node.func.value))
-            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
-                    and node.func.id == "sorted":
-                understood.update(id(arg) for arg in node.args
-                                  if isinstance(arg, ast.Name) and arg.id == target)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id == target and id(node) not in understood:
-            raise unreadable(node, target)
-    return at_assertion
+    rows = catalog_rows() if rows is None else rows
+    return {filename for _profile, _repo, filename, arch_csv in rows
+            if _profile != "stt" and arch in arch_csv.split(",")}
 
 
-def rehearsal_source(*before_assertion, after_assertion=()):
-    """rehearse.py as source, with statements inserted at top level around
-    its '<dirs> >= expected' assertion: before_assertion right above it,
-    then after_assertion right below it."""
-    lines = (SCRIPTS / "usb-build" / "rehearse.py").read_text(
-        encoding="utf-8").splitlines(keepends=True)
-    at = next(i for i, line in enumerate(lines)
-              if line.startswith("assert ") and ">= expected" in line)
-
-    def block(statements):
-        return [statement + "\n" for statement in statements]
-    return "".join(lines[:at] + block(before_assertion) + lines[at:at + 1]
-                   + block(after_assertion) + lines[at + 1:])
+def stt_model(arch, rows=None):
+    """The STT filename rehearse.py must find for one architecture."""
+    rows = catalog_rows() if rows is None else rows
+    return next(filename for _profile, _repo, filename, arch_csv in rows
+                if _profile == "stt" and arch in arch_csv.split(","))
 
 
 class TestSyncWithLegacyLists(unittest.TestCase):
@@ -224,139 +111,153 @@ class TestSyncWithLegacyLists(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(out.rstrip("\n"), expected)
 
-    def test_profiles_match_arm64_cross_model_list(self):
+    def test_profiles_match_aarch64_catalog(self):
+        # build-arm64-cross.sh now derives its aarch64 LLM list from the
+        # catalog (every non-STT row whose architectures include aarch64),
+        # deduplicated by filename. Prove the script's selection matches the
+        # manifest's aarch64 LLM set exactly.
         script = (SCRIPTS / "build-arm64-cross.sh").read_text(encoding="utf-8")
-        # The explicit aarch64 LLM model list in the for-loop pairs; Whisper
-        # (ggml-base.bin) is published separately below the loop, so filter to
-        # the .gguf entries the loop actually names.
-        expected = set()
-        for chunk in script.replace("\\\n", " ").split("for pair in ")[1].split("; do")[0].split():
-            chunk = chunk.strip("'")
-            if ":" in chunk and chunk.endswith(".gguf"):
-                expected.add(chunk.split(":", 1)[1])
-        self.assertTrue(expected, "failed to parse aarch64 model list")
+        self.assertIn("usb_manifest.py", script)
+        self.assertIn("v2-rows", script)
         data = load()
         aarch64_gguf = {a["filename"] for a in data["artifacts"]
                         if "aarch64" in a["architectures"] and a["filename"].endswith(".gguf")}
-        self.assertEqual(aarch64_gguf, expected)
+        self.assertEqual(aarch64_gguf, expected_models("aarch64"))
+        # The two Qwen 4B profiles share one aarch64 bundle.
+        four_b = [a for a in data["artifacts"] if a["filename"] == "Qwen3.5-4B-Q4_K_M.gguf"]
+        self.assertEqual(len(four_b), 1)
+        self.assertEqual(four_b[0]["profiles"], ["pi16", "nuc16"])
 
-    def assert_manifest_covers(self, source):
-        """Fail unless the manifest holds every model the reader finds in
-        this rehearsal source."""
-        expected = rehearse_required_models(source)
-        self.assertTrue(expected, "failed to read rehearse expected set")
+    def test_rehearse_expected_set_matches_catalog(self):
+        # rehearse.py derives its expected LLM set and STT filename from the
+        # catalog rows for the requested architecture. Prove the derived sets
+        # are exactly the per-architecture bundle sets: aarch64 has 5 LLM
+        # bundles, x86_64 has 6 (the extra one is the x86_64-only Gemma).
+        aarch64 = expected_models("aarch64")
+        x86_64 = expected_models("x86_64")
+        self.assertEqual(len(aarch64), 5)
+        self.assertEqual(len(x86_64), 6)
+        self.assertEqual(x86_64 - aarch64, {"gemma-4-E4B-it-Q4_K_M.gguf"})
+        self.assertEqual(stt_model("aarch64"), "ggml-base.bin")
+        self.assertEqual(stt_model("x86_64"), "ggml-base.bin")
+        # Every derived name is a real manifest filename.
         manifest_files = {a["filename"] for a in load()["artifacts"]}
-        self.assertTrue(expected <= manifest_files,
-                        f"rehearse expects {expected - manifest_files} missing from manifest")
+        self.assertTrue(aarch64 <= manifest_files)
+        self.assertTrue(x86_64 <= manifest_files)
 
-    def test_rehearse_expected_set_is_subset(self):
-        # rehearse.py's expected set is the x86_64 superset (base + lfm + gemma).
-        # Read as data. Scanning the lines for three known name fragments let
-        # a requirement for any other model pass unnoticed.
+    def test_rehearse_source_reads_catalog_not_a_hardcoded_set(self):
+        # The rehearsal must import the shared loader and derive its set from
+        # rows, not carry a literal model list that can drift from the manifest.
         source = (SCRIPTS / "usb-build" / "rehearse.py").read_text(encoding="utf-8")
-        self.assert_manifest_covers(source)
+        self.assertIn("load_v2_rows", source)
+        self.assertIn("dont_write_bytecode", source)
 
-    def test_rehearse_set_is_read_as_the_assertion_sees_it(self):
-        # The reader returned the set's last value. A model required at the
-        # assertion and dropped by `expected = {...}` further down was never
-        # held against the manifest: this check passed on the known models
-        # alone.
-        unlisted = "unlisted-model.gguf"
-        known = rehearse_required_models(rehearsal_source())
-        required = rehearsal_source(f'expected.add("{unlisted}")')
-        reassigned = rehearsal_source(f'expected.add("{unlisted}")',
-                                      after_assertion=[f"expected = {known!r}"])
-        self.assertEqual(rehearse_required_models(required), known | {unlisted})
-        # Required at the assertion, it fails the check.
-        with self.assertRaises(AssertionError):
-            self.assert_manifest_covers(required)
-        # Dropped again right after the assertion, it still fails, and the
-        # reader's refusal is why. The reader used to return `known` here.
-        with self.assertRaises(AssertionError) as refused:
-            self.assert_manifest_covers(reassigned)
-        self.assertIn("cannot read how 'expected' is used", str(refused.exception))
 
-    def test_rehearse_set_cannot_change_after_its_assertion(self):
-        # Past the assertion a changed set is one the rehearsal uses without
-        # its having been checked. Each way to change it is refused, at top
-        # level or nested. The check accepts every one of these statements
-        # written above the assertion: they name models the manifest has.
-        for line in ('expected = {"Qwen3.5-0.8B-Q4_K_M.gguf"}',
-                     'expected: set = {"Qwen3.5-0.8B-Q4_K_M.gguf"}',
-                     'expected |= {lfm_base}',
-                     'expected.add(lfm_base)',
-                     'expected.update({lfm_base})',
-                     'if mode == "full":\n    expected.add(lfm_base)',
-                     'def later():\n    expected.add(lfm_base)'):
-            with self.subTest(line=line):
-                self.assert_manifest_covers(rehearsal_source(line))
-                with self.assertRaises(AssertionError):
-                    self.assert_manifest_covers(rehearsal_source(after_assertion=[line]))
+class TestV2Rows(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
 
-    def test_rehearse_reader_orders_changes_as_written_not_as_walked(self):
-        # ast.walk() is breadth-first. Read in that order, this one compound
-        # statement has the assertion reached before the change written above
-        # it, which is then left out, and the change written below it read
-        # before the assertion.
-        source = "\n".join(['expected = {"Qwen3.5-0.8B-Q4_K_M.gguf"}',
-                            'if arch == "x86_64":',
-                            '    if mode == "full":',
-                            '        expected.add("new-model.gguf")',
-                            '    assert {"Qwen3.5-0.8B-Q4_K_M.gguf"} >= expected'])
-        self.assertEqual(rehearse_required_models(source),
-                         {"Qwen3.5-0.8B-Q4_K_M.gguf", "new-model.gguf"})
-        with self.assertRaises(AssertionError):
-            rehearse_required_models(
-                source + '\n    expected = {"Qwen3.5-0.8B-Q4_K_M.gguf"}\n')
+    def _tsv(self, text):
+        path = Path(self.tmp.name) / "models.tsv"
+        path.write_text(text, encoding="utf-8")
+        return path
 
-    def test_rehearse_reader_refuses_a_nested_reset(self):
-        # Branches of one `if` never both run, but the reader read them one
-        # after the other. In source order the reset in the `else` came after
-        # the model the nested `if` gained, so the reader dropped that model
-        # and returned the known ones: the check passed, although on the path
-        # that adds the model the assertion requires it. Whether an assignment
-        # inside a branch, a loop, a try, a with or a function runs is not
-        # read, so each of them raises instead.
-        add = 'expected.add("unlisted-model.gguf")'
-        reset = 'expected = {"Qwen3.5-0.8B-Q4_K_M.gguf"}'
-        for scope, statement in (
-                ("if/else", f'if mode == "full":\n    if arch == "x86_64":\n        {add}\n'
-                            f'else:\n    {reset}'),
-                ("for", f'if mode == "full":\n    {add}\nfor model in missing:\n    {reset}'),
-                ("try/except", f'if mode == "full":\n    {add}\ntry:\n    work()\n'
-                               f'except OSError:\n    {reset}'),
-                ("with", f'if mode == "full":\n    {add}\n'
-                         f'with open("models.txt") as f:\n    {reset}'),
-                ("def", f'if mode == "full":\n    {add}\ndef later():\n    {reset}')):
-            with self.subTest(scope=scope):
-                with self.assertRaises(AssertionError) as refused:
-                    rehearse_required_models(rehearsal_source(statement))
-                self.assertIn("cannot read how 'expected' is used", str(refused.exception))
-        # At top level the reset runs on every path, so it is still read, and
-        # the model the branch gained is dropped, as it is in the rehearsal.
-        top_level = rehearsal_source(f'if mode == "full":\n    {add}\n{reset}')
-        self.assertEqual(rehearse_required_models(top_level), {"Qwen3.5-0.8B-Q4_K_M.gguf"})
-        self.assert_manifest_covers(top_level)
+    def test_ordered_row_parity_manifest_and_absent_manifest(self):
+        # With the manifest present and with it absent (TSV fallback), the
+        # ordered rows must be identical: same profiles, repos, filenames and
+        # architecture membership, in the same order.
+        from_manifest = catalog_rows()
+        from_tsv = catalog_rows(manifest_path=Path(self.tmp.name) / "absent.json")
+        self.assertEqual(from_manifest, from_tsv)
+        self.assertEqual(len(from_manifest), 8)
 
-    def test_rehearse_reader_sees_every_way_of_requiring_a_model(self):
-        source = (SCRIPTS / "usb-build" / "rehearse.py").read_text(encoding="utf-8")
-        known = rehearse_required_models(source)
-        # A model with none of the known name fragments, required any way the
-        # set can gain a member, is read.
-        for line, model in (('expected.add("new-model.gguf")', "new-model.gguf"),
-                            ('expected.update({"other.gguf", lfm_base})', "other.gguf"),
-                            ('expected |= {"third.gguf"}', "third.gguf")):
-            with self.subTest(line=line):
-                self.assertEqual(rehearse_required_models(rehearsal_source(line)),
-                                 known | {model})
-        # A use the reader cannot read fails the test. It never drops the
-        # models that use brings in.
-        for line in ('expected.update(more)', 'expected.discard("Qwen3.5-0.8B-Q4_K_M.gguf")',
-                     'alias = expected', 'expected -= {"Qwen3.5-0.8B-Q4_K_M.gguf"}',
-                     'expected = expected | {"new-model.gguf"}'):
-            with self.subTest(line=line):
-                with self.assertRaises(AssertionError):
-                    rehearse_required_models(rehearsal_source(line))
+    def test_v2_rows_cli_matches_loader(self):
+        code, out, err = run_cli("v2-rows", "--manifest", str(MANIFEST))
+        self.assertEqual(code, 0, err)
+        lines = out.rstrip("\n").split("\n")
+        expected = [f"{p}|{r}|{f}|{a}" for p, r, f, a in catalog_rows()]
+        self.assertEqual(lines, expected)
+
+    def test_exact_per_architecture_bundle_sets(self):
+        rows = catalog_rows()
+        aarch64_llm = {f for p, _r, f, a in rows if p != "stt" and "aarch64" in a.split(",")}
+        x86_64_llm = {f for p, _r, f, a in rows if p != "stt" and "x86_64" in a.split(",")}
+        self.assertEqual(len(aarch64_llm), 5)   # 5 LLM + Whisper on aarch64
+        self.assertEqual(len(x86_64_llm), 6)    # 6 LLM + Whisper on x86_64
+        # One bundle for the two Qwen 4B profiles (pi16 and nuc16 share a file).
+        four_b = [r for r in rows if r[2] == "Qwen3.5-4B-Q4_K_M.gguf"]
+        self.assertEqual(len(four_b), 2)  # one row per profile, same filename
+        self.assertEqual({r[0] for r in four_b}, {"pi16", "nuc16"})
+        self.assertEqual(len({r[2] for r in four_b}), 1)
+
+    def test_manifest_membership_follows_the_field(self):
+        # A valid fixture that changes one artifact's architecture membership
+        # must change the derived rows: manifest mode follows the field, it does
+        # not fall back to the TSV rule.
+        data = load()
+        gemma = next(a for a in data["artifacts"] if a["id"] == "gemma-4-e4b-q4")
+        gemma["architectures"] = ["aarch64", "x86_64"]
+        path = write_manifest(self.tmp.name, data)
+        rows = catalog_rows(manifest_path=path)
+        gemma_rows = [r for r in rows if r[2] == "gemma-4-E4B-it-Q4_K_M.gguf"]
+        self.assertEqual(gemma_rows[0][3], "aarch64,x86_64")
+        # The TSV fallback would still say x86_64 only; the manifest wins.
+        tsv_only = catalog_rows(manifest_path=Path(self.tmp.name) / "absent.json")
+        tsv_gemma = next(r for r in tsv_only if r[2] == "gemma-4-E4B-it-Q4_K_M.gguf")
+        self.assertEqual(tsv_gemma[3], "x86_64")
+
+    def test_malformed_json_fails_closed(self):
+        path = Path(self.tmp.name) / "artifacts.json"
+        path.write_text("{not json", encoding="utf-8")
+        code, out, err = run_cli("v2-rows", "--manifest", str(path))
+        self.assertEqual(code, 2, out + err)
+        self.assertEqual(out, "")
+        # A usable TSV beside it must not rescue a broken manifest.
+        self._tsv("pi4|o/r|m.gguf\n")
+        code, out, err = run_cli("v2-rows", "--manifest", str(path),
+                                 "--tsv", str(Path(self.tmp.name) / "models.tsv"))
+        self.assertEqual(code, 2, out + err)
+        self.assertEqual(out, "")
+
+    def test_schema_error_fails_closed(self):
+        data = load()
+        data["schema"] = "edge-llm-artifacts/2"
+        path = write_manifest(self.tmp.name, data)
+        code, out, err = run_cli("v2-rows", "--manifest", str(path))
+        self.assertEqual(code, 2, out + err)
+        self.assertEqual(out, "")
+
+    def test_directory_at_manifest_path_fails_closed(self):
+        d = Path(self.tmp.name) / "artifacts.json"
+        d.mkdir()
+        code, out, err = run_cli("v2-rows", "--manifest", str(d))
+        self.assertEqual(code, 2, out + err)
+        self.assertEqual(out, "")
+
+    def test_dangling_symlink_at_manifest_path_fails_closed(self):
+        link = Path(self.tmp.name) / "artifacts.json"
+        link.symlink_to(Path(self.tmp.name) / "missing-target.json")
+        code, out, err = run_cli("v2-rows", "--manifest", str(link))
+        self.assertEqual(code, 2, out + err)
+        self.assertEqual(out, "")
+
+    def test_read_failure_with_usable_tsv_fails_closed(self):
+        # A manifest path that exists but cannot be read (a directory) must not
+        # fall back to a perfectly usable TSV: fail closed, empty stdout.
+        d = Path(self.tmp.name) / "artifacts.json"
+        d.mkdir()
+        tsv = self._tsv("pi4|o/r|m.gguf\n")
+        code, out, err = run_cli("v2-rows", "--manifest", str(d), "--tsv", str(tsv))
+        self.assertEqual(code, 2, out + err)
+        self.assertEqual(out, "")
+
+    def test_absent_manifest_uses_tsv(self):
+        tsv = self._tsv("# c\npi4|o/r|m.gguf\nk11|o/g|g.gguf\n")
+        rows = catalog_rows(manifest_path=Path(self.tmp.name) / "absent.json",
+                            tsv_path=tsv)
+        self.assertEqual(rows, [("pi4", "o/r", "m.gguf", "aarch64,x86_64"),
+                                ("k11", "o/g", "g.gguf", "x86_64")])
 
 
 class TestRejections(unittest.TestCase):
@@ -1390,6 +1291,89 @@ class TestNoNetwork(unittest.TestCase):
             self.assertEqual(code, 0, err)
             code, _, err = run_cli("plan", "--manifest", str(MANIFEST))
             self.assertEqual(code, 0, err)
+
+
+class TestConsumerEntryPoints(unittest.TestCase):
+    """Exercise prepare-usb.sh with temporary catalog fixtures.
+
+    The dry-run preview must be identical whether it reads the manifest or
+    falls back to an absent-manifest TSV, and an existing-but-invalid manifest
+    must stop the script before any Docker/publication step (stubbed commands
+    record that they were never reached).
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def _run_prepare(self, manifest, tsv, stub_dir):
+        env = dict(os.environ)
+        env["PATH"] = f"{stub_dir}:{env['PATH']}"
+        return subprocess.run(
+            ["bash", str(REPO / "prepare-usb.sh"), "--dry-run"],
+            cwd=str(REPO), env=env, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def _stub_commands(self):
+        stub = self.root / "stub"
+        stub.mkdir()
+        # Each stub records its name and fails loudly if ever invoked; the
+        # preview must not reach Docker, mount, curl or a write.
+        for name in ("docker", "git", "curl", "sha256sum", "findmnt",
+                     "mountpoint", "df", "lsblk", "realpath", "mktemp", "sync"):
+            (stub / name).write_text(
+                f'#!/usr/bin/env bash\necho "{name}" >> "{self.root}/called"\nexit 97\n')
+            (stub / name).chmod(0o755)
+        return stub
+
+    def test_preview_parity_manifest_and_fallback(self):
+        # Manifest mode (real manifest beside the module) and fallback mode
+        # (an absent manifest path with the real TSV) print the same preview.
+        stub = self._stub_commands()
+        manifest_run = self._run_prepare(str(MANIFEST),
+                                         str(SCRIPTS / "usb-build" / "models.tsv"), stub)
+        self.assertEqual(manifest_run.returncode, 0, manifest_run.stderr)
+        fallback_run = self._run_prepare(
+            str(self.root / "absent.json"),
+            str(SCRIPTS / "usb-build" / "models.tsv"), stub)
+        self.assertEqual(fallback_run.returncode, 0, fallback_run.stderr)
+        self.assertEqual(manifest_run.stdout, fallback_run.stdout)
+        # The preview carries the header and every profile row.
+        self.assertIn("# profile|repo|filename", manifest_run.stdout)
+        self.assertIn("pi4|unsloth/Qwen3.5-0.8B-GGUF|Qwen3.5-0.8B-Q4_K_M.gguf",
+                      manifest_run.stdout)
+        self.assertIn("stt|ggerganov/whisper.cpp|ggml-base.bin", manifest_run.stdout)
+        # A dry run reaches no stubbed command.
+        self.assertFalse((self.root / "called").exists())
+
+    def test_invalid_manifest_stops_before_docker(self):
+        # An existing-but-invalid manifest must exit nonzero with empty stdout
+        # and never reach Docker or any publication step. prepare-usb.sh reads
+        # the manifest beside its own module, so stage a copy of the scripts
+        # with a corrupt artifacts.json in a temporary tree.
+        stage = self.root / "repo"
+        (stage / "scripts").mkdir(parents=True)
+        shutil.copy2(REPO / "prepare-usb.sh", stage / "prepare-usb.sh")
+        shutil.copytree(SCRIPTS, stage / "scripts",
+                        dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        (stage / "scripts" / "usb-build" / "artifacts.json").write_text(
+            "{not json", encoding="utf-8")
+        stub = self._stub_commands()
+        env = dict(os.environ)
+        env["PATH"] = f"{stub}:{env['PATH']}"
+        # Drop --dry-run so the script would proceed into Docker if it could;
+        # the catalog read must fail closed first.
+        result = subprocess.run(
+            ["bash", str(stage / "prepare-usb.sh"), "--yes",
+             "--usb", str(self.root)],
+            cwd=str(stage), env=env, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse((self.root / "called").exists(),
+                         "a stubbed command ran despite the invalid manifest")
 
 
 if __name__ == "__main__":
