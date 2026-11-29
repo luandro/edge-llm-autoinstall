@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Run an optional K11 USB model with a compatible existing llama-server (no installs)."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+HOME = Path.home()
+MODELS = {
+    "bonsai": ("bonsai", "prism-ml/Ternary-Bonsai-2.5-27B-GGUF", "Ternary-Bonsai-2.5-27B-Q2_0.gguf", "", "", ""),
+    "inkling-pi": ("inkling", "ggml-org/Inkling-2-Mini-GGUF", "Inkling-2-Mini-IQ4_NL.gguf", "harness-hub/Inkling-2-Mini-pi-adapted-preview-GGUF", "Inkling-2-Mini-pi-lora-F16.gguf", ""),
+}
+for name, adapter_repo, filename in (
+    ("base", "", ""),
+    ("pi", "harness-hub/Qwen3.8-27B-pi-adapted-GGUF", "Qwen3.8-27B-pi-lora-F16.gguf"),
+    ("hermes", "harness-hub/Qwen3.8-27B-hermes-adapted-GGUF", "Qwen3.8-27B-hermes-lora-F16.gguf"),
+    ("opencode", "harness-hub/Qwen3.8-27B-opencode-adapted-GGUF", "Qwen3.8-27B-opencode-lora-F16.gguf"),
+    ("super", "harness-hub/Qwen3.8-27B-super-adapter-GGUF", "Qwen3.8-27B-super-adapter-lora-F16.gguf"),
+):
+    MODELS["qwen-" + name] = ("qwen", "ggml-org/Qwen3.8-27B-GGUF", "Qwen3.8-27B-Q4_K_M.gguf", adapter_repo, filename, "")
+for harness in ("pi", "hermes", "opencode"):
+    MODELS["twil-" + harness] = (
+        "twil", "mradermacher/TwIL-8B-GGUF", "TwIL-8B.Q8_0.gguf",
+        "harness-hub/TwIL-8B-" + harness + "-GGUF",
+        "TwIL-8B-harbor-" + harness + "-lora-F16.gguf",
+        "harness-hub/TwIL-8B-" + harness,
+    )
+
+
+def stop(msg):
+    raise SystemExit("[k11-run] " + msg)
+
+
+def usb_root(text):
+    root = Path(text).expanduser().resolve(strict=True)
+    for option in (root, root / "edge-llm-usb"):
+        if (option / ".edge-llm-usb-v1").is_file():
+            return option
+    stop("No prepared USB kit found")
+
+
+def check_file(path):
+    check = path.with_name(path.name + ".sha256")
+    if not path.is_file() or not check.is_file():
+        stop("Missing model or SHA256 sidecar: " + str(path))
+    expected = check.read_text().strip()
+    if not re.fullmatch("[0-9a-f]{64}", expected):
+        stop("Invalid SHA256 sidecar: " + str(check))
+    h = hashlib.sha256()
+    with path.open("rb") as r:
+        for chunk in iter(lambda: r.read(4 * 1024 * 1024), b""):
+            h.update(chunk)
+    if h.hexdigest() != expected:
+        stop("Checksum failed: " + str(path))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--usb", help="prepared USB path")
+    p.add_argument("--model", choices=sorted(MODELS), default="bonsai")
+    p.add_argument("--server", help="existing llama-server executable, preferably Vulkan/RADV")
+    p.add_argument("--backend", choices=["auto", "vulkan", "cpu"], default="auto")
+    p.add_argument("--gpu-layers", type=int, default=99)
+    p.add_argument("--context", type=int, default=8192)
+    p.add_argument("--port", type=int, default=8081)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--accept-noncommercial", action="store_true")
+    args = p.parse_args()
+    if args.context < 512 or args.context > 65536 or args.gpu_layers < 0 or not 1024 < args.port <= 65535:
+        stop("Context 512..65536, nonnegative GPU layers, port 1025..65535 required")
+    if args.model.startswith("twil-") and not args.accept_noncommercial:
+        stop("TwIL webAI NON-COMMERCIAL license requires --accept-noncommercial")
+    if not args.usb and not args.dry_run:
+        stop("Specify --usb /mounted/USB")
+    group, base_repo, base_name, adapter_repo, adapter_name, template_repo = MODELS[args.model]
+    root = usb_root(args.usb) if args.usb else Path("/mounted/edge-llm-usb")
+    pack = root / "extras/k11/models" / group
+    base = pack / base_repo / base_name
+    adapter = pack / adapter_repo / adapter_name if adapter_name else None
+    template = pack / template_repo / "chat_template.jinja" if template_repo else None
+    if not args.dry_run:
+        if sys.platform != "linux" or os.uname().machine != "x86_64":
+            stop("Target launcher supports Linux x86-64 only")
+        for file in (base, adapter, template):
+            if file:
+                check_file(file)
+    binary = args.server
+    if not binary:
+        candidates = [
+            HOME / ".local/share/edge-llm/src/llama.cpp/build-vulkan/bin/llama-server",
+            Path("/usr/local/bin/llama-server"),
+        ]
+        binary = next((str(c) for c in candidates if c.is_file() and os.access(c, os.X_OK)), "")
+        binary = binary or shutil.which("llama-server")
+    if not binary and not args.dry_run:
+        stop("Build upstream llama.cpp Vulkan/RADV or pass --server /path/to/llama-server")
+    binary = binary or "llama-server"
+    layers = args.gpu_layers
+    if args.backend == "cpu":
+        layers = 0
+    elif args.backend == "auto" and shutil.which("vulkaninfo"):
+        result = subprocess.run(["vulkaninfo", "--summary"], text=True, capture_output=True, timeout=20)
+        if "RADV" not in result.stdout.upper() + result.stderr.upper():
+            print("[k11-run] RADV not detected; CPU fallback (GPU layers=0)", file=sys.stderr)
+            layers = 0
+    elif args.backend == "vulkan" and not args.dry_run:
+        result = subprocess.run(["vulkaninfo", "--summary"], text=True, capture_output=True, timeout=20) if shutil.which("vulkaninfo") else None
+        if not result or "RADV" not in result.stdout.upper() + result.stderr.upper():
+            stop("Requested Vulkan but no RADV detected")
+    if layers >= 99 and not args.dry_run:
+        needed = {"inkling": 20, "qwen": 22, "twil": 12}.get(group, 0)
+        sizes = []
+        for f in Path("/sys/class/drm").glob("card*/device/mem_info_gtt_total"):
+            try:
+                sizes.append(int(f.read_text().strip()))
+            except (OSError, ValueError):
+                continue
+        if needed and sizes and max(sizes) < needed * (1024**3):
+            stop(f"Full offload needs ~{needed} GiB GPU-addressable GTT. Use --gpu-layers 16 or --backend cpu, without kernel tuning.")
+    cmd = [binary, "-m", str(base), "--alias", args.model, "--host", "127.0.0.1",
+           "--port", str(args.port), "--jinja", "-t", "8", "-c", str(args.context),
+           "-np", "1", "-ub", "256", "-ngl", str(layers),
+           "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"]
+    if adapter:
+        cmd.extend(["--lora", str(adapter)])
+    if template:
+        cmd.extend(["--chat-template-file", str(template)])
+    if args.model == "inkling-pi":
+        cmd.extend(["--chat-template-kwargs", '{"reasoning_effort":"none"}'])
+    elif args.model in ("qwen-pi", "qwen-hermes", "qwen-opencode"):
+        cmd.extend(["--chat-template-kwargs", '{"enable_thinking":false}'])
+    elif args.model == "bonsai":
+        cmd.extend(["--min-p", "0"])
+    print(f"K11 model: {args.model} | GPU layers: {layers} | context: {args.context} | http://127.0.0.1:{args.port}/v1", flush=True)
+    print("Launch:", " ".join(shlex_quote(arg) for arg in cmd), flush=True)
+    if not args.dry_run:
+        os.execv(binary, cmd)
+
+
+def shlex_quote(text):
+    import shlex
+    return shlex.quote(text)
+
+
+if __name__ == "__main__":
+    main()
