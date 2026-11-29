@@ -43,6 +43,10 @@ The pack lives under `edge-llm-usb/extras/k11/models/<group>/<owner>/<repo>/<fil
 Verify offline on laptop:
 
 ```bash
+# Verify the default pack (Bonsai, Inkling and Qwen):
+python3 scripts/k11_usb_pack.py --usb /media/$USER/WORKSHOP \
+  --models bonsai,inkling,qwen --verify-only
+# Only if you also downloaded TwIL:
 python3 scripts/k11_usb_pack.py --usb /media/$USER/WORKSHOP \
   --models all --verify-only
 bash scripts/rehearse-usb.sh --usb /media/$USER/WORKSHOP
