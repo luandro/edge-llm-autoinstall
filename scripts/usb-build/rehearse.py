@@ -17,19 +17,24 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 from usb_manifest import load_v2_rows  # noqa: E402
 
-arch, mode = sys.argv[1:]
-root = pathlib.Path("/kit/portable") / arch
-# Derive the expected LLM bundles and the STT filename from the catalog rows
-# for this architecture, instead of a hardcoded set. A non-STT row is an LLM
-# bundle; the STT row names the Whisper model.
-rows = load_v2_rows()
-expected = {filename for _profile, _repo, filename, arch_csv in rows
+
+def required_models(arch, rows):
+    """The LLM bundle filenames the rehearsal must find for one architecture.
+
+    A non-STT row is an LLM bundle. The set is derived from the catalog rows
+    for arch, never a hardcoded literal, so the rehearsal and the manifest
+    cannot drift. Importable so a test exercises the real selection.
+    """
+    return {filename for _profile, _repo, filename, arch_csv in rows
             if _profile != "stt" and arch in arch_csv.split(",")}
-stt_model = next(filename for _profile, _repo, filename, arch_csv in rows
-                 if _profile == "stt" and arch in arch_csv.split(","))
-lfm_base = "LFM3-1.7B-Q4_K_M.gguf"
-lfm_adapter = "LFM3-1.7B-harbor-hermes-lora-F16.gguf"
-assert {p.name for p in (root / "llm").iterdir() if p.is_dir()} >= expected
+
+
+def stt_model(arch, rows):
+    """The STT (Whisper) filename the rehearsal must find for one architecture."""
+    return next(filename for _profile, _repo, filename, arch_csv in rows
+                if _profile == "stt" and arch in arch_csv.split(","))
+
+
 def verify(directory, names):
     found = {}
     for line in (directory / "SHA256SUMS").read_text().splitlines():
@@ -40,13 +45,19 @@ def verify(directory, names):
         assert digest == h, f"checksum mismatch: {name}"
         found[name] = h
     assert set(found) == set(names)
+
+
 def copied(source, dest):
     shutil.copyfile(source, dest)
     dest.chmod(0o755)
     return str(dest)
+
+
 def run(args, timeout=120):
     return subprocess.run(args, check=True, text=True, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, timeout=timeout).stdout
+
+
 def infer(binary, model, work, adapter=None):
     log = work / "server.log"
     start = time.monotonic()
@@ -90,28 +101,45 @@ def infer(binary, model, work, adapter=None):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-with tempfile.TemporaryDirectory() as d:
-    work = pathlib.Path(d)
-    for model in sorted(expected):
-        bundle = root / "llm" / model
-        verify(bundle, ["llama-server", model])
-        binary = copied(bundle / "llama-server", work / "llama-server")
-        print(arch, model, run([binary,"--version"]).strip(),flush=True)
-        if model == lfm_adapter:
-            continue
-        if mode == "full" or (mode == "small" and "0.8B" in model):
-            infer(binary, bundle / model, work)
-            if model == lfm_base:
-                verify(root / "llm" / lfm_adapter, ["llama-server", lfm_adapter])
-                infer(binary, bundle / model, work, root / "llm" / lfm_adapter / lfm_adapter)
-    bundle = root / "stt"
-    verify(bundle, ["whisper-cli", stt_model])
-    binary = copied(bundle / "whisper-cli", work / "whisper-cli")
-    run([binary,"--help"])
-    if mode != "version":
-        for language in ["pt","en"]:
-            start = time.monotonic()
-            result = run([binary,"-m",str(bundle/stt_model),"-f",f"/kit/samples/sample-{language}.wav",
-                          "-l",language,"-t","2"], timeout=600)
-            print(json.dumps({"stt":language,"elapsed_s":round(time.monotonic()-start,2),"output":result[-2500:]},ensure_ascii=False),flush=True)
+
+
+def main():
+    arch, mode = sys.argv[1:]
+    root = pathlib.Path("/kit/portable") / arch
+    # Derive the expected LLM bundles and the STT filename from the catalog rows
+    # for this architecture, instead of a hardcoded set.
+    rows = load_v2_rows()
+    expected = required_models(arch, rows)
+    stt = stt_model(arch, rows)
+    lfm_base = "LFM3-1.7B-Q4_K_M.gguf"
+    lfm_adapter = "LFM3-1.7B-harbor-hermes-lora-F16.gguf"
+    assert {p.name for p in (root / "llm").iterdir() if p.is_dir()} >= expected
+    with tempfile.TemporaryDirectory() as d:
+        work = pathlib.Path(d)
+        for model in sorted(expected):
+            bundle = root / "llm" / model
+            verify(bundle, ["llama-server", model])
+            binary = copied(bundle / "llama-server", work / "llama-server")
+            print(arch, model, run([binary,"--version"]).strip(),flush=True)
+            if model == lfm_adapter:
+                continue
+            if mode == "full" or (mode == "small" and "0.8B" in model):
+                infer(binary, bundle / model, work)
+                if model == lfm_base:
+                    verify(root / "llm" / lfm_adapter, ["llama-server", lfm_adapter])
+                    infer(binary, bundle / model, work, root / "llm" / lfm_adapter / lfm_adapter)
+        bundle = root / "stt"
+        verify(bundle, ["whisper-cli", stt])
+        binary = copied(bundle / "whisper-cli", work / "whisper-cli")
+        run([binary,"--help"])
+        if mode != "version":
+            for language in ["pt","en"]:
+                start = time.monotonic()
+                result = run([binary,"-m",str(bundle/stt),"-f",f"/kit/samples/sample-{language}.wav",
+                              "-l",language,"-t","2"], timeout=600)
+                print(json.dumps({"stt":language,"elapsed_s":round(time.monotonic()-start,2),"output":result[-2500:]},ensure_ascii=False),flush=True)
     print(f"PASS {arch} {mode}: binary/manifest checks; inspect any inference outputs for quality. Not physical target validation.",flush=True)
+
+
+if __name__ == "__main__":
+    main()

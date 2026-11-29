@@ -13,6 +13,7 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 import unittest.mock
@@ -23,7 +24,17 @@ MANIFEST = SCRIPTS / "usb-build" / "artifacts.json"
 
 _spec = importlib.util.spec_from_file_location("usb_manifest", SCRIPTS / "usb_manifest.py")
 usb_manifest = importlib.util.module_from_spec(_spec)
+# Register before exec so rehearse.py's `from usb_manifest import ...` reuses
+# this exact module object (its selection is then the one under test).
+sys.modules["usb_manifest"] = usb_manifest
 _spec.loader.exec_module(usb_manifest)
+
+# Import the rehearsal as a module so the tests exercise its real per-arch
+# selection (required_models/stt_model) instead of re-deriving the rule.
+_rehearse_spec = importlib.util.spec_from_file_location(
+    "rehearse", SCRIPTS / "usb-build" / "rehearse.py")
+rehearse = importlib.util.module_from_spec(_rehearse_spec)
+_rehearse_spec.loader.exec_module(rehearse)
 
 
 def load():
@@ -145,12 +156,36 @@ class TestSyncWithLegacyLists(unittest.TestCase):
         self.assertTrue(aarch64 <= manifest_files)
         self.assertTrue(x86_64 <= manifest_files)
 
-    def test_rehearse_source_reads_catalog_not_a_hardcoded_set(self):
-        # The rehearsal must import the shared loader and derive its set from
-        # rows, not carry a literal model list that can drift from the manifest.
-        source = (SCRIPTS / "usb-build" / "rehearse.py").read_text(encoding="utf-8")
-        self.assertIn("load_v2_rows", source)
-        self.assertIn("dont_write_bytecode", source)
+    def test_rehearse_required_models_exact_per_architecture(self):
+        # Exercise the rehearsal's actual selection for both architectures
+        # instead of re-deriving its rule or matching source strings. A wrong
+        # architecture filter or an extra required model would fail here.
+        rows = catalog_rows()
+        x86_64 = rehearse.required_models("x86_64", rows)
+        aarch64 = rehearse.required_models("aarch64", rows)
+        self.assertEqual(x86_64, {
+            "Qwen3.5-0.8B-Q4_K_M.gguf",
+            "Qwen3.5-2B-Q4_K_M.gguf",
+            "Qwen3.5-4B-Q4_K_M.gguf",
+            "gemma-4-E4B-it-Q4_K_M.gguf",
+            "LFM3-1.7B-Q4_K_M.gguf",
+            "LFM3-1.7B-harbor-hermes-lora-F16.gguf",
+        })  # 6 LLM bundles on x86_64
+        self.assertEqual(aarch64, x86_64 - {"gemma-4-E4B-it-Q4_K_M.gguf"})  # 5 on aarch64
+        self.assertEqual(len(x86_64), 6)
+        self.assertEqual(len(aarch64), 5)
+        # The LoRA adapter and its base ship together on both architectures.
+        for arch_models in (x86_64, aarch64):
+            self.assertIn("LFM3-1.7B-Q4_K_M.gguf", arch_models)
+            self.assertIn("LFM3-1.7B-harbor-hermes-lora-F16.gguf", arch_models)
+        # One Qwen 4B bundle serves both pi16 and nuc16 (deduped by filename).
+        self.assertEqual(sum("Qwen3.5-4B" in m for m in x86_64), 1)
+        self.assertEqual(sum("Qwen3.5-4B" in m for m in aarch64), 1)
+        # Whisper is the STT bundle on both architectures.
+        self.assertEqual(rehearse.stt_model("x86_64", rows), "ggml-base.bin")
+        self.assertEqual(rehearse.stt_model("aarch64", rows), "ggml-base.bin")
+        # The rehearsal imports the shared loader, not a private copy.
+        self.assertIs(rehearse.load_v2_rows, usb_manifest.load_v2_rows)
 
 
 class TestV2Rows(unittest.TestCase):
@@ -1307,12 +1342,30 @@ class TestConsumerEntryPoints(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
 
-    def _run_prepare(self, manifest, tsv, stub_dir):
+    def _stage(self, name, manifest, tsv):
+        """A temp tree prepare-usb.sh can run in, with the scripts it sources.
+
+        usb_manifest.py resolves the manifest and the TSV beside itself, so a
+        staged copy reads exactly the catalog files staged here: the manifest
+        when present, models.tsv only when the manifest is absent.
+        """
+        stage = self.root / name
+        (stage / "scripts" / "usb-build").mkdir(parents=True)
+        shutil.copy2(REPO / "prepare-usb.sh", stage / "prepare-usb.sh")
+        shutil.copy2(SCRIPTS / "usb-common.sh", stage / "scripts" / "usb-common.sh")
+        shutil.copy2(SCRIPTS / "usb_manifest.py", stage / "scripts" / "usb_manifest.py")
+        if manifest is not None:
+            shutil.copy2(manifest, stage / "scripts" / "usb-build" / "artifacts.json")
+        if tsv is not None:
+            shutil.copy2(tsv, stage / "scripts" / "usb-build" / "models.tsv")
+        return stage
+
+    def _run_prepare(self, stage, stub_dir):
         env = dict(os.environ)
         env["PATH"] = f"{stub_dir}:{env['PATH']}"
         return subprocess.run(
-            ["bash", str(REPO / "prepare-usb.sh"), "--dry-run"],
-            cwd=str(REPO), env=env, text=True,
+            ["bash", str(stage / "prepare-usb.sh"), "--dry-run"],
+            cwd=str(stage), env=env, text=True,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def _stub_commands(self):
@@ -1328,15 +1381,22 @@ class TestConsumerEntryPoints(unittest.TestCase):
         return stub
 
     def test_preview_parity_manifest_and_fallback(self):
-        # Manifest mode (real manifest beside the module) and fallback mode
-        # (an absent manifest path with the real TSV) print the same preview.
+        # Manifest mode (a staged manifest beside the module) and fallback mode
+        # (a staged tree with models.tsv and NO artifacts.json) print the same
+        # preview. The fallback tree has no manifest, so the TSV is the only
+        # source: an identical preview proves the entry point's TSV fallback
+        # works, not that both runs read the checked-in manifest.
         stub = self._stub_commands()
-        manifest_run = self._run_prepare(str(MANIFEST),
-                                         str(SCRIPTS / "usb-build" / "models.tsv"), stub)
+        manifest_stage = self._stage("manifest", MANIFEST,
+                                     SCRIPTS / "usb-build" / "models.tsv")
+        manifest_run = self._run_prepare(manifest_stage, stub)
         self.assertEqual(manifest_run.returncode, 0, manifest_run.stderr)
-        fallback_run = self._run_prepare(
-            str(self.root / "absent.json"),
-            str(SCRIPTS / "usb-build" / "models.tsv"), stub)
+        fallback_stage = self._stage("fallback", None,
+                                     SCRIPTS / "usb-build" / "models.tsv")
+        # The fallback tree must have no manifest at all.
+        self.assertFalse(
+            (fallback_stage / "scripts" / "usb-build" / "artifacts.json").exists())
+        fallback_run = self._run_prepare(fallback_stage, stub)
         self.assertEqual(fallback_run.returncode, 0, fallback_run.stderr)
         self.assertEqual(manifest_run.stdout, fallback_run.stdout)
         # The preview carries the header and every profile row.
@@ -1344,6 +1404,15 @@ class TestConsumerEntryPoints(unittest.TestCase):
         self.assertIn("pi4|unsloth/Qwen3.5-0.8B-GGUF|Qwen3.5-0.8B-Q4_K_M.gguf",
                       manifest_run.stdout)
         self.assertIn("stt|ggerganov/whisper.cpp|ggml-base.bin", manifest_run.stdout)
+        # Prove the fallback read the staged TSV, not the checked-in manifest:
+        # a sentinel row added to the staged models.tsv must reach the preview.
+        tsv = fallback_stage / "scripts" / "usb-build" / "models.tsv"
+        tsv.write_text(tsv.read_text(encoding="utf-8")
+                       + "sentinel|owner/sentinel|sentinel.gguf\n", encoding="utf-8")
+        sentinel_run = self._run_prepare(fallback_stage, stub)
+        self.assertEqual(sentinel_run.returncode, 0, sentinel_run.stderr)
+        self.assertIn("sentinel|owner/sentinel|sentinel.gguf", sentinel_run.stdout)
+        self.assertNotIn("sentinel", manifest_run.stdout)
         # A dry run reaches no stubbed command.
         self.assertFalse((self.root / "called").exists())
 
