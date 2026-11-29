@@ -848,6 +848,52 @@ class TestVerifyKitFixture(unittest.TestCase):
                         self.assertIn("lone surrogate", err.lower())
         self.assertGreater(sites, 100)
 
+    def test_omitted_hash_size_or_revision_is_rejected_not_a_keyerror(self):
+        # validate read sha256, bytes and revision with .get(), so an omitted
+        # key passed as null: removing sha256 from the unlocked LFM3 entry made
+        # validate succeed while plan raised an uncaught KeyError. verify-kit
+        # reads the field by subscript too, but only once the bundle is
+        # present, which is why this runs against the complete fixture kit.
+        pristine = json.loads(json.dumps(self.data))
+        commands = (("validate",), ("tsv",), ("plan",), ("verify-kit", str(self.kit)))
+        for idx, art in enumerate(pristine["artifacts"]):
+            for field in ("sha256", "bytes", "revision"):
+                with self.subTest(artifact=art["id"], field=field):
+                    self.data = json.loads(json.dumps(pristine))
+                    del self.data["artifacts"][idx][field]
+                    self._save()
+                    for command in commands:
+                        code, out, err = run_cli(*command, "--manifest", str(self.manifest))
+                        self.assertEqual(code, 2, out + err)
+                        self.assertEqual(out, "")
+                        self.assertIn(f"ERROR: artifacts[{idx}].{field}: must be recorded "
+                                      "as a value or null", err)
+
+    def test_null_hash_size_or_revision_is_usable_by_every_command(self):
+        # An explicit null is how an artifact says a value is not recorded. It
+        # stays valid, and the commands that read the field by subscript treat
+        # it as not recorded instead of raising KeyError.
+        pristine = json.loads(json.dumps(self.data))
+        for idx, art in enumerate(pristine["artifacts"]):
+            for field in ("sha256", "bytes", "revision"):
+                with self.subTest(artifact=art["id"], field=field):
+                    self.data = json.loads(json.dumps(pristine))
+                    # Only an unlocked artifact may leave a field null.
+                    self.data["artifacts"][idx].update({field: None, "status": "unlocked"})
+                    self._save()
+                    for command in ("validate", "tsv", "plan"):
+                        code, out, err = run_cli(command, "--manifest", str(self.manifest))
+                        self.assertEqual(code, 0, err)
+                        if command == "plan":
+                            self.assertIn(f"{art['id']}: null field(s) or unlocked", out)
+                    code, out, err = self._verify("--full-hash")
+                    self.assertEqual(code, 0, out + err)
+                    for arch in art["architectures"]:
+                        self.assertIn(f"OK {art['id']}[{arch}]: ", out)
+                        if field == "sha256":
+                            self.assertIn(f"UNLOCKED {art['id']}[{arch}]: no sha256 "
+                                          "recorded in manifest", out)
+
 
 class TestCliHelp(unittest.TestCase):
     def test_full_hash_help_names_the_sha256sums_check(self):

@@ -192,6 +192,12 @@ def validate_manifest(data):
         _check_relpath(art["repo"], f"{where}.repo")
         _check_bare_filename(art.get("filename"), f"{where}.filename")
         by_name.setdefault(art["filename"], art)
+        # revision, sha256 and bytes may be null, and the checks below read an
+        # omitted key as one. plan and verify-kit read them by subscript, so
+        # such a manifest passed validate and then raised an uncaught KeyError.
+        # The keys are required: not recorded is an explicit null.
+        for field in ("revision", "sha256", "bytes"):
+            _require(field in art, f"{where}.{field}: must be recorded as a value or null")
         rev = art.get("revision")
         _require(rev is None or (isinstance(rev, str) and re.match(r"^[0-9a-f]{7,64}$", rev)),
                  f"{where}.revision: must be null or a hex revision")
