@@ -4,7 +4,11 @@
 Schema: edge-llm-artifacts/1 (scripts/usb-build/artifacts.json).
 
 Subcommands:
-  validate            Check schema, allowed values and path safety.
+  validate            Check schema, allowed values and path safety. A bundle
+                      directory belongs to one artifact: two artifacts must
+                      not place their file in the same directory, because its
+                      single SHA256SUMS would have to match two
+                      bundle_files lists.
   tsv                 Print the legacy models.tsv rows from the manifest.
   plan                Deduped byte totals per architecture and per pack, plus
                       null/unlocked items and license-review-pending items.
@@ -26,7 +30,9 @@ import sys
 SCHEMA = "edge-llm-artifacts/1"
 PACKS = ("core", "optional", "research")
 ARCHES = ("aarch64", "x86_64")
-HEX64 = re.compile(r"^[0-9a-f]{64}$")
+# Used with fullmatch() only. With match() or search(), '$' also matches in
+# front of a trailing newline, and verify-kit then compared the whole string.
+HEX64 = re.compile(r"[0-9a-f]{64}")
 # Keys whose name looks like a credential are rejected anywhere in the tree.
 SECRET_KEY = re.compile(r"(?i)(api[_-]?key|secret|password|passwd|token|credential|private[_-]?key)")
 # Files whose name alone would look like a secret.
@@ -49,6 +55,10 @@ def load_manifest(path):
         data = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
     except OSError as exc:
         _fail(f"cannot read manifest {path}: {exc}")
+    except UnicodeDecodeError as exc:
+        # Raised by read_text() before there is any JSON to parse. It is a
+        # ValueError, which main() does not catch either.
+        _fail(f"manifest is not valid UTF-8: {exc}")
     except json.JSONDecodeError as exc:
         _fail(f"manifest is not valid JSON: {exc}")
     if not isinstance(data, dict) or data.get("schema") != SCHEMA:
@@ -199,10 +209,13 @@ def validate_manifest(data):
         for field in ("revision", "sha256", "bytes"):
             _require(field in art, f"{where}.{field}: must be recorded as a value or null")
         rev = art.get("revision")
-        _require(rev is None or (isinstance(rev, str) and re.match(r"^[0-9a-f]{7,64}$", rev)),
+        # fullmatch(): '$' also matches in front of a trailing newline, and
+        # verify-kit then compared the whole string against SHA256SUMS.
+        _require(rev is None or (isinstance(rev, str)
+                                 and re.fullmatch(r"[0-9a-f]{7,64}", rev)),
                  f"{where}.revision: must be null or a hex revision")
         sha = art.get("sha256")
-        _require(sha is None or (isinstance(sha, str) and HEX64.match(sha)),
+        _require(sha is None or (isinstance(sha, str) and HEX64.fullmatch(sha)),
                  f"{where}.sha256: must be null or 64 hex chars")
         size = art.get("bytes")
         _require(size is None or (isinstance(size, int) and not isinstance(size, bool) and size >= 0),
@@ -341,6 +354,19 @@ def validate_manifest(data):
             _fail(f"duplicate filename {name!r} in {seen_names[name]!r} and {art['id']!r}")
         seen_names[name] = art["id"]
 
+    # Shared bundle directory guard. Two artifacts in one directory would read
+    # the same SHA256SUMS against two different bundle_files lists, so no
+    # checksum file could pass both. The layout is rejected here instead of
+    # being verified against a union of the two lists.
+    seen_dirs = {}
+    for art in artifacts:
+        bundle_dir = pathlib.PurePosixPath(art["kit_path"]).parent
+        if bundle_dir in seen_dirs:
+            _fail(f"duplicate bundle directory {str(bundle_dir)!r} in "
+                  f"{seen_dirs[bundle_dir]!r} and {art['id']!r}: a bundle "
+                  f"directory belongs to one artifact")
+        seen_dirs[bundle_dir] = art["id"]
+
     # Manifest profiles must line up with the artifact profile lists exactly.
     declared = []
     for art in artifacts:
@@ -445,7 +471,12 @@ def _printable(text):
 
 
 def _snapshot(root):
-    """Fingerprint of the tree (path, type, size, mtime) without reading contents."""
+    """Fingerprint of the tree (path, type, size, mtime) without reading contents.
+
+    Every entry below root counts, an ordinary directory included: an empty
+    one has no other entry that could record it. A symlink is recorded as the
+    link alone and its target is never visited.
+    """
     entries = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames.sort()
@@ -459,8 +490,11 @@ def _snapshot(root):
             entries.append((rel, "file", st.st_size, st.st_mtime_ns))
         for name in sorted(dirnames):
             full = pathlib.Path(dirpath) / name
+            rel = str(full.relative_to(root))
             if full.is_symlink():
-                entries.append((str(full.relative_to(root)), "link", os.readlink(full)))
+                entries.append((rel, "link", os.readlink(full)))
+            else:
+                entries.append((rel, "dir"))
     return entries
 
 
@@ -510,26 +544,47 @@ def _symlinks_under(root):
 def _read_sums(sums):
     """Parse a SHA256SUMS file into ({name: digest}, problems).
 
-    A non-blank line that is not exactly "<digest> <name>", or that repeats a
-    filename, is returned as a problem instead of being ignored. The first
-    entry for a repeated filename is the one kept.
+    A line is what sha256sum writes: "<digest>", one space, a mode marker (a
+    space, or '*' for binary), then the filename up to the end of the line.
+    Spaces inside the filename are part of it. A non-blank line of another
+    shape, or one that repeats a filename, is returned as a problem instead
+    of being ignored. The first entry for a repeated filename is the one kept.
     """
     recorded = {}
     problems = []
-    text = sums.read_text(encoding="utf-8", errors="replace")
+    try:
+        # Strict. errors="replace" turns a byte that is not UTF-8 into U+FFFD,
+        # which a manifest filename may legitimately contain, and the record
+        # then passed for a file of that name.
+        text = sums.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return {}, [f"SHA256SUMS is not valid UTF-8 (byte {exc.start})"]
     for number, line in enumerate(text.splitlines(), 1):
-        parts = line.split()
-        if not parts:
+        if not line.strip():
             continue
-        if len(parts) != 2:
+        digest, space, rest = line.partition(" ")
+        if not space or rest[:1] not in (" ", "*") or len(rest) < 2:
             problems.append(f"malformed SHA256SUMS line {number}")
             continue
-        digest, name = parts
+        name = rest[1:]
         if name in recorded:
             problems.append(f"duplicate SHA256SUMS entry for {name!r} on line {number}")
             continue
         recorded[name] = digest
     return recorded, problems
+
+
+def _hash_mismatch(label, path, digest, report):
+    """Hash path and report it when its SHA256SUMS digest disagrees.
+
+    Returns True when a problem was reported. The caller has already made
+    sure the path resolves inside the kit.
+    """
+    actual = _sha256_file(path)
+    if actual != digest:
+        report(f"MISMATCH {label}: {path.name} hash {actual} != SHA256SUMS {digest}")
+        return True
+    return False
 
 
 def cmd_verify_kit(args):
@@ -593,6 +648,18 @@ def cmd_verify_kit(args):
             if not sums.is_file():
                 detail += " (no SHA256SUMS)"
             report(f"MISSING {label}: {art['kit_path']}{detail}")
+            if args.full_hash and sums.is_file():
+                # The bundle is incomplete, not empty. A file that is present
+                # and has a record is still hashed, so a corrupted helper is
+                # reported beside the missing model instead of once the model
+                # is restored. Only a check with no input is skipped: a missing
+                # file, or one without a record.
+                recorded, sum_problems = _read_sums(sums)
+                for problem in sum_problems:
+                    report(f"MISMATCH {label}: {problem}")
+                for extra in art["bundle_files"]:
+                    if extra not in missing and extra in recorded:
+                        _hash_mismatch(label, bundle_dir / extra, recorded[extra], report)
             continue
 
         recorded, sum_problems = _read_sums(sums)
@@ -604,7 +671,7 @@ def cmd_verify_kit(args):
                    f"!= bundle_files {sorted(art['bundle_files'])}")
             mismatch = True
         for name, digest in recorded.items():
-            if not HEX64.match(digest):
+            if not HEX64.fullmatch(digest):
                 report(f"MISMATCH {label}: SHA256SUMS entry for {name!r} "
                        f"is not 64 hex chars: {digest!r}")
                 mismatch = True
@@ -627,10 +694,7 @@ def cmd_verify_kit(args):
             # SHA256SUMS entry. Where the manifest hash equals that entry,
             # the same digest settles both comparisons.
             for extra in art["bundle_files"]:
-                actual = _sha256_file(bundle_dir / extra)
-                if recorded.get(extra) != actual:
-                    report(f"MISMATCH {label}: {extra} hash "
-                           f"{actual} != SHA256SUMS {recorded.get(extra)}")
+                if _hash_mismatch(label, bundle_dir / extra, recorded.get(extra), report):
                     mismatch = True
 
         if art["sha256"] is None:
@@ -646,11 +710,20 @@ def cmd_verify_kit(args):
         if bundle_dir in scanned:
             continue
         scanned.add(bundle_dir)
-        # Never list a directory that leaves the kit or cannot be resolved. A
-        # declared one was already reported as ESCAPE above.
-        if _within_or_none(kit, bundle_dir) is not None or not bundle_dir.is_dir():
-            continue
         label = f"{art['id']}[{arch}]"
+        # Never list a directory that leaves the kit or cannot be resolved: it
+        # is reported as an escape instead, by its own path and never by what
+        # the link points to. A declared one was already reported as ESCAPE
+        # above. One built for an architecture the artifact does not declare
+        # was skipped by that loop, so it is reported here; absent, it is fine.
+        escape = _within_or_none(kit, bundle_dir)
+        if escape is not None:
+            if bundle_dir not in declared_dirs:
+                report(f"ESCAPE {label}: symlink leaves the kit or cannot be "
+                       f"resolved: {escape}")
+            continue
+        if not bundle_dir.is_dir():
+            continue
         links = []
         if bundle_dir not in declared_dirs:
             report(f"EXTRA {bundle_dir.relative_to(kit)}/ "

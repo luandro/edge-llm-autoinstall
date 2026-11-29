@@ -3,6 +3,7 @@
 Proves the manifest stays in sync with the hand-maintained lists and that the
 checker rejects unsafe manifests and never mutates a kit. No network access.
 """
+import ast
 import contextlib
 import hashlib
 import importlib.util
@@ -78,6 +79,92 @@ def surrogate_variants(node, where="$"):
                 yield site, items
 
 
+def rehearse_required_models(source):
+    """The model names rehearse.py requires, read from its source as data.
+
+    rehearse.py keeps no importable list. It builds one set, then asserts that
+    the kit's bundle directories are a superset of it. This follows that set
+    through the module's syntax tree; nothing is executed. A name used for a
+    model must be bound to a string constant earlier in the file. The set may
+    only be assigned a literal, gain members through `|=`, .add() or
+    .update(), be handed to sorted() and sit on the right of that one
+    assertion. Any other use raises, so a model named in a new way fails the
+    test instead of being left out of it.
+    """
+    def unreadable(node, target):
+        return AssertionError(f"rehearse.py line {node.lineno}: cannot read how "
+                              f"{target!r} is used; extend rehearse_required_models()")
+
+    tree = ast.parse(source)
+    asserted = [cmp.comparators[0] for cmp in ast.walk(tree)
+                if isinstance(cmp, ast.Compare) and len(cmp.ops) == 1
+                and isinstance(cmp.ops[0], ast.GtE)
+                and isinstance(cmp.comparators[0], ast.Name)]
+    if len(asserted) != 1:
+        raise AssertionError(f"rehearse.py: expected one '<dirs> >= <set>' "
+                             f"assertion, found {len(asserted)}")
+    target = asserted[0].id
+    strings = {}
+    required = []
+    # id() of every Name node that was understood; the sweep at the end
+    # rejects each one that was not.
+    understood = {id(asserted[0])}
+
+    def text(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.Name) and node.id in strings:
+            return strings[node.id]
+        raise unreadable(node, target)
+
+    def items(node):
+        if not isinstance(node, (ast.Set, ast.List, ast.Tuple)):
+            raise unreadable(node, target)
+        return [text(item) for item in node.elts]
+
+    for stmt in tree.body:
+        for node in ast.walk(stmt):
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                # Any other target is left to the sweep, which rejects it if
+                # it names the set.
+                if len(targets) != 1 or not isinstance(targets[0], ast.Name):
+                    continue
+                name = targets[0].id
+                if name == target:
+                    required[:] = items(node.value)
+                    understood.add(id(targets[0]))
+                elif isinstance(node.value, ast.Constant) \
+                        and isinstance(node.value.value, str):
+                    strings[name] = node.value.value
+            elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) \
+                    and node.target.id == target:
+                if not isinstance(node.op, ast.BitOr):
+                    raise unreadable(node, target)
+                required.extend(items(node.value))
+                understood.add(id(node.target))
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                    and isinstance(node.func.value, ast.Name) \
+                    and node.func.value.id == target:
+                method, args = node.func.attr, node.args
+                if method == "add" and len(args) == 1 and not node.keywords:
+                    required.append(text(args[0]))
+                elif method == "update" and args and not node.keywords:
+                    for arg in args:
+                        required.extend(items(arg))
+                else:
+                    raise unreadable(node, target)
+                understood.add(id(node.func.value))
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+                    and node.func.id == "sorted":
+                understood.update(id(arg) for arg in node.args
+                                  if isinstance(arg, ast.Name) and arg.id == target)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == target and id(node) not in understood:
+            raise unreadable(node, target)
+    return set(required)
+
+
 class TestSyncWithLegacyLists(unittest.TestCase):
     def test_tsv_matches_models_tsv(self):
         expected = (SCRIPTS / "usb-build" / "models.tsv").read_text(encoding="utf-8").rstrip("\n")
@@ -102,19 +189,36 @@ class TestSyncWithLegacyLists(unittest.TestCase):
         self.assertEqual(aarch64_gguf, expected)
 
     def test_rehearse_expected_set_is_subset(self):
-        source = (SCRIPTS / "usb-build" / "rehearse.py").read_text(encoding="utf-8")
         # rehearse.py's expected set is the x86_64 superset (base + lfm + gemma).
-        expected = set()
-        for line in source.splitlines():
-            if ".gguf\"" in line and ("Qwen3.5" in line or "LFM3" in line or "gemma" in line):
-                for token in line.replace("{", " ").replace("}", " ").replace(",", " ").split():
-                    if token.endswith(".gguf\"") or token.endswith(".gguf"):
-                        expected.add(token.strip('",'))
-        self.assertTrue(expected, "failed to parse rehearse expected set")
+        # Read as data. Scanning the lines for three known name fragments let
+        # a requirement for any other model pass unnoticed.
+        source = (SCRIPTS / "usb-build" / "rehearse.py").read_text(encoding="utf-8")
+        expected = rehearse_required_models(source)
+        self.assertTrue(expected, "failed to read rehearse expected set")
         data = load()
         manifest_files = {a["filename"] for a in data["artifacts"]}
         self.assertTrue(expected <= manifest_files,
                         f"rehearse expects {expected - manifest_files} missing from manifest")
+
+    def test_rehearse_reader_sees_every_way_of_requiring_a_model(self):
+        source = (SCRIPTS / "usb-build" / "rehearse.py").read_text(encoding="utf-8")
+        known = rehearse_required_models(source)
+        # A model with none of the known name fragments, required any way the
+        # set can gain a member, is read.
+        for line, model in (('expected.add("new-model.gguf")', "new-model.gguf"),
+                            ('expected.update({"other.gguf", lfm_base})', "other.gguf"),
+                            ('expected |= {"third.gguf"}', "third.gguf")):
+            with self.subTest(line=line):
+                self.assertEqual(rehearse_required_models(source + "\n" + line + "\n"),
+                                 known | {model})
+        # A use the reader cannot read fails the test. It never drops the
+        # models that use brings in.
+        for line in ('expected.update(more)', 'expected.discard("Qwen3.5-0.8B-Q4_K_M.gguf")',
+                     'alias = expected', 'expected -= {"Qwen3.5-0.8B-Q4_K_M.gguf"}',
+                     'expected = expected | {"new-model.gguf"}'):
+            with self.subTest(line=line):
+                with self.assertRaises(AssertionError):
+                    rehearse_required_models(source + "\n" + line + "\n")
 
 
 class TestRejections(unittest.TestCase):
@@ -270,6 +374,58 @@ class TestRejections(unittest.TestCase):
         # let an id that ends in one through. plan and verify-kit start their
         # rows with the id.
         self._reject(self._set("id", "qwen35-08b-q4\n"), "control characters")
+
+    def test_trailing_newline_in_revision_or_sha256_rejected(self):
+        # '$' also matches in front of a final newline, so a hex value with one
+        # appended passed validate. verify-kit then compared the whole string
+        # with the SHA256SUMS record and reported a mismatch of its own making.
+        for field in ("revision", "sha256"):
+            with self.subTest(field=field):
+                value = self.base["artifacts"][0][field] + "\n"
+                self._reject(self._set(field, value), f"artifacts[0].{field}")
+        # An explicit null stays valid for an unlocked artifact.
+        data = json.loads(json.dumps(self.base))
+        art = next(a for a in data["artifacts"] if a["id"] == "lfm3-17b-q4")
+        art["revision"], art["sha256"] = None, None
+        path = write_manifest(self.tmp.name, data)
+        code, out, err = run_cli("validate", "--manifest", str(path))
+        self.assertEqual(code, 0, err)
+        self.assertIn("OK ", out)
+
+    def test_invalid_utf8_manifest_is_an_input_error(self):
+        # read_text() raised UnicodeDecodeError before there was any JSON to
+        # parse. Neither load_manifest() nor main() catches it, so the user
+        # got a traceback and exit code 1 instead of an input error.
+        path = Path(self.tmp.name) / "invalid.json"
+        path.write_bytes(b'\xff\xfe{"schema": "edge-llm-artifacts/1"}')
+        for command in ("validate", "tsv", "plan", "verify-kit"):
+            with self.subTest(command=command):
+                # verify-kit reads the manifest before it looks at any kit.
+                kit = [self.tmp.name] if command == "verify-kit" else []
+                code, out, err = run_cli(command, "--manifest", str(path), *kit)
+                self.assertEqual(code, 2, out + err)
+                self.assertEqual(out, "")
+                self.assertIn("ERROR: manifest is not valid UTF-8", err)
+
+    def test_shared_bundle_directory_rejected(self):
+        # validate accepted two artifacts with different models in one
+        # directory. Each then compared the same SHA256SUMS with its own file
+        # set, so no checksum file could satisfy both.
+        def mutate(d):
+            first, second = d["artifacts"][0], d["artifacts"][1]
+            second["kit_path"] = first["kit_path"].rsplit("/", 1)[0] + "/" + second["filename"]
+
+        data = json.loads(json.dumps(self.base))
+        mutate(data)
+        path = write_manifest(self.tmp.name, data)
+        for command in ("validate", "tsv", "plan", "verify-kit"):
+            with self.subTest(command=command):
+                kit = [self.tmp.name] if command == "verify-kit" else []
+                code, out, err = run_cli(command, "--manifest", str(path), *kit)
+                self.assertEqual(code, 2, out + err)
+                self.assertEqual(out, "")
+                self.assertIn("duplicate bundle directory", err)
+                self.assertIn("'qwen35-08b-q4' and 'qwen35-2b-q4'", err)
 
     def test_lone_surrogate_in_path_fields_rejected(self):
         # JSON accepts the "\ud800" escape, but neither the filesystem nor a
@@ -456,11 +612,7 @@ class TestVerifyKitFixture(unittest.TestCase):
                 for extra in art["bundle_files"]:
                     if extra != art["filename"]:
                         (bundle / extra).write_bytes(b"bin")
-                lines = []
-                for name in art["bundle_files"]:
-                    h = hashlib.sha256((bundle / name).read_bytes()).hexdigest()
-                    lines.append(f"{h}  {name}")
-                (bundle / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
+                self._write_sums(art, arch)
         self.manifest = write_manifest(self.tmp.name, self.data)
 
     def _first_kit_path(self, art):
@@ -485,6 +637,35 @@ class TestVerifyKitFixture(unittest.TestCase):
 
     def _bundle(self, art, arch):
         return (self.kit / art["kit_path"].replace("{arch}", arch)).parent
+
+    def _write_sums(self, art, arch, binary=False):
+        """Rewrite one bundle's SHA256SUMS from the files on disk.
+
+        Each line is as sha256sum writes it: the digest, a space, a mode
+        marker and the filename.
+        """
+        bundle = self._bundle(art, arch)
+        lines = [f"{hashlib.sha256((bundle / name).read_bytes()).hexdigest()} "
+                 f"{'*' if binary else ' '}{name}" for name in art["bundle_files"]]
+        (bundle / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def _rename_model(self, art, new):
+        """Rename art's model in the manifest and on disk, the other artifacts
+        that fall back to it included. A bundle directory is named after its
+        model, so it is renamed as well."""
+        old = art["filename"]
+        bundles = [self._bundle(art, arch) for arch in art["architectures"]]
+        for other in self.data["artifacts"]:
+            for field in ("filename", "kit_path", "fallback"):
+                if other.get(field) is not None:
+                    other[field] = other[field].replace(old, new)
+            other["bundle_files"] = [new if b == old else b for b in other["bundle_files"]]
+        for bundle in bundles:
+            (bundle / old).rename(bundle / new)
+            bundle.rename(bundle.with_name(new))
+        for arch in art["architectures"]:
+            self._write_sums(art, arch)
+        self._save()
 
     def _verify(self, *extra):
         return run_cli("verify-kit", str(self.kit), "--manifest", str(self.manifest), *extra)
@@ -635,20 +816,108 @@ class TestVerifyKitFixture(unittest.TestCase):
         self.assertIn(f"MISMATCH {art['id']}[{arch}]: {art['filename']} size", out)
 
     def test_malformed_sums_line_detected(self):
-        # A line sha256sum -c cannot parse used to be dropped silently.
+        # A line sha256sum cannot parse used to be dropped silently.
         art = self.data["artifacts"][0]
         sums = self._bundle(art, "x86_64") / "SHA256SUMS"
         text = sums.read_text(encoding="utf-8")
-        for bad in ("garbage\n", text.splitlines()[0] + " extra-field\n"):
+        digest, helper = text.splitlines()[0].split()
+        for bad in ("garbage\n", f"{digest} {helper}\n", f"SHA256 ({helper}) = {digest}\n"):
             with self.subTest(line=bad.strip()):
                 sums.write_text(text + bad, encoding="utf-8")
                 code, out, err = self._verify()
                 self.assertEqual(code, 1, out + err)
                 self.assertIn("malformed", out)
+        # What follows the marker is the filename, spaces included. The same
+        # record with one more word is well formed and names a file that no
+        # bundle declares, which is a mismatch of its own.
+        sums.write_text(text + f"{digest}  {helper} extra-field\n", encoding="utf-8")
+        code, out, err = self._verify()
+        self.assertEqual(code, 1, out + err)
+        self.assertNotIn("malformed", out)
+        self.assertIn(f"MISMATCH {art['id']}[x86_64]: SHA256SUMS entries "
+                      f"['{art['filename']}', '{helper}', '{helper} extra-field'] "
+                      f"!= bundle_files ['{art['filename']}', '{helper}']", out)
         # Blank lines are the only thing a reader may skip.
         sums.write_text(text + "\n\n", encoding="utf-8")
         code, out, err = self._verify()
         self.assertEqual(code, 0, out + err)
+
+    def test_spaces_in_a_checksum_filename_are_preserved(self):
+        # validate accepts a bundle file named 'server helper', but its valid
+        # record split into three tokens and was reported as malformed.
+        art = self.data["artifacts"][0]
+        helper = next(b for b in art["bundle_files"] if b != art["filename"])
+        spaced = "server helper"
+        art["bundle_files"] = [spaced if b == helper else b for b in art["bundle_files"]]
+        for arch in art["architectures"]:
+            bundle = self._bundle(art, arch)
+            (bundle / helper).rename(bundle / spaced)
+            # Both markers sha256sum writes: text on aarch64, binary on x86_64.
+            self._write_sums(art, arch, binary=(arch == "x86_64"))
+        self._save()
+        code, out, err = self._verify("--full-hash")
+        self.assertEqual(code, 0, out + err)
+        for arch in art["architectures"]:
+            self.assertIn(f"OK {art['id']}[{arch}]: ", out)
+        # The duplicate and unexpected-name checks act on the parsed name.
+        sums = self._bundle(art, "x86_64") / "SHA256SUMS"
+        text = sums.read_text(encoding="utf-8")
+        record = next(line for line in text.splitlines() if line.endswith((" " + spaced, "*" + spaced)))
+        for extra, needle in ((record, "duplicate"),
+                              (record.replace(spaced, "other helper"), "!=")):
+            with self.subTest(extra=extra):
+                sums.write_text(text + extra + "\n", encoding="utf-8")
+                code, out, err = self._verify()
+                self.assertEqual(code, 1, out + err)
+                self.assertIn(f"MISMATCH {art['id']}[x86_64]", out)
+                self.assertIn(needle, out)
+
+    def test_undecodable_sums_byte_cannot_stand_in_for_a_replacement_char_name(self):
+        # A manifest filename may contain U+FFFD. Read with errors="replace",
+        # a byte that is not UTF-8 at that position in SHA256SUMS became that
+        # same character, and the record passed even under --full-hash.
+        art = self.data["artifacts"][0]
+        # How a manifest may spell a byte that is not UTF-8.
+        replacement = chr(0xFFFD)
+        self._rename_model(art, "Qwen3.5-0.8B-Q4_K_M" + replacement + ".gguf")
+        code, out, err = self._verify("--full-hash")
+        self.assertEqual(code, 0, out + err)  # correctly encoded, it passes
+        for arch in art["architectures"]:
+            self.assertIn(f"OK {art['id']}[{arch}]: ", out)
+        sums = self._bundle(art, "x86_64") / "SHA256SUMS"
+        sums.write_bytes(sums.read_bytes().replace(replacement.encode(), b"\xff"))
+        code, out, err = self._verify("--full-hash")
+        self.assertEqual(code, 1, out + err)
+        self.assertIn(f"MISMATCH {art['id']}[x86_64]: SHA256SUMS is not valid UTF-8", out)
+        self.assertNotIn(f"OK {art['id']}[x86_64]", out)
+        self.assertIn(f"OK {art['id']}[aarch64]: ", out)
+
+    def test_present_files_are_hashed_when_the_bundle_is_incomplete(self):
+        # With one file missing, the MISSING report ended the artifact, so
+        # --full-hash never reached a helper that was still present and its
+        # corruption went unreported.
+        art = self.data["artifacts"][0]
+        arch = art["architectures"][0]
+        bundle = self._bundle(art, arch)
+        helper = next(b for b in art["bundle_files"] if b != art["filename"])
+        original = {name: (bundle / name).read_bytes() for name in art["bundle_files"]}
+        for gone, kept in ((art["filename"], helper), (helper, art["filename"])):
+            with self.subTest(missing=gone):
+                (bundle / gone).unlink()
+                # Nothing else is wrong: the missing file is the only problem.
+                code, out, err = self._verify("--full-hash")
+                self.assertEqual(code, 1, out + err)
+                self.assertIn(f"MISSING {art['id']}[{arch}]: ", out)
+                self.assertNotIn(f"MISMATCH {art['id']}[{arch}]", out)
+                # The file that is still there is checked against its record.
+                (bundle / kept).write_bytes(b"tampered")
+                code, out, err = self._verify("--full-hash")
+                self.assertEqual(code, 1, out + err)
+                self.assertIn(f"MISSING {art['id']}[{arch}]: ", out)
+                self.assertIn(f"MISMATCH {art['id']}[{arch}]: {kept} hash", out)
+                self.assertNotIn(f"OK {art['id']}[{arch}]", out)
+                for name, content in original.items():
+                    (bundle / name).write_bytes(content)
 
     def test_duplicate_sums_entry_detected(self):
         # A repeated filename used to override the earlier digest silently.
@@ -685,6 +954,28 @@ class TestVerifyKitFixture(unittest.TestCase):
         self.assertEqual(code, 1, out + err)
         self.assertIn("EXTRA portable/aarch64/llm/gemma-4-E4B-it-Q4_K_M.gguf/", out)
 
+    def test_escaping_symlink_on_an_undeclared_arch_bundle_is_reported(self):
+        # Gemma is x86_64-only, so the declared-artifact loop skips its
+        # aarch64 path. The extra scan saw the symlink leave the kit and
+        # continued without a word, so verification exited 0.
+        art = next(a for a in self.data["artifacts"] if a["id"] == "gemma-4-e4b-q4")
+        self.assertEqual(art["architectures"], ["x86_64"])
+        outside = Path(self.tmp.name) / "outside-tree"
+        outside.mkdir()
+        bundle = self._bundle(art, "aarch64")
+        bundle.symlink_to(outside)
+        before = self._snapshot()
+        code, out, err = self._verify()
+        self.assertEqual(code, 1, out + err)
+        # verify-kit prints the kit path it resolved.
+        shown = self.kit.resolve() / bundle.relative_to(self.kit)
+        self.assertIn(f"ESCAPE {art['id']}[aarch64]: symlink leaves the kit or "
+                      f"cannot be resolved: {shown}\n", out)
+        # The link is named by its own path, never by what it points to.
+        self.assertNotIn("outside-tree", out + err)
+        self.assertIn(f"OK {art['id']}[x86_64]: ", out)
+        self.assertEqual(before, self._snapshot(), "verify-kit mutated the fixture")
+
     def test_extra_subdirectory_and_broken_symlink_detected(self):
         art = self.data["artifacts"][0]
         bundle = self._bundle(art, "x86_64")
@@ -696,6 +987,44 @@ class TestVerifyKitFixture(unittest.TestCase):
         self.assertIn("EXTRA portable/x86_64/llm/Qwen3.5-0.8B-Q4_K_M.gguf/scratch", out)
         self.assertIn("EXTRA portable/x86_64/llm/Qwen3.5-0.8B-Q4_K_M.gguf/dangling", out)
         self.assertEqual(before, self._snapshot(), "verify-kit mutated the fixture")
+
+    def test_directory_added_after_the_extra_scan_is_detected(self):
+        # The final snapshot visited an empty directory that had appeared in a
+        # declared bundle, but recorded nothing for it. Both snapshots then
+        # matched and verify-kit exited 0, although the directory is EXTRA.
+        art = self.data["artifacts"][0]
+        bundle = self._bundle(art, "x86_64")
+        real_snapshot = usb_manifest._snapshot
+        taken = []
+
+        def snapshot_with_a_late_directory(root):
+            if taken:  # the second call: the extra scan is over
+                (bundle / "late").mkdir()
+            taken.append(root)
+            return real_snapshot(root)
+
+        with unittest.mock.patch.object(usb_manifest, "_snapshot",
+                                        side_effect=snapshot_with_a_late_directory):
+            code, out, err = self._verify()
+        self.assertEqual(len(taken), 2)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("ERROR: kit tree changed during verification", out)
+
+    def test_snapshot_counts_directories_and_never_a_link_target(self):
+        # An ordinary directory is an entry of the fingerprint, an empty one
+        # too. A symlinked one is the link alone: what it points to is not
+        # visited.
+        art = self.data["artifacts"][0]
+        bundle = self._bundle(art, "x86_64")
+        (bundle / "empty").mkdir()
+        target = self.kit / "portable" / "x86_64" / "stt"
+        (bundle / "to-stt").symlink_to(target)
+        entries = usb_manifest._snapshot(self.kit)
+        rel = bundle.relative_to(self.kit)
+        self.assertIn((str(rel / "empty"), "dir"), entries)
+        self.assertEqual([entry for entry in entries
+                          if entry[0].startswith(str(rel / "to-stt"))],
+                         [(str(rel / "to-stt"), "link", str(target))])
 
     def test_escaping_symlink_inside_extra_subdir_detected(self):
         art = self.data["artifacts"][0]
