@@ -1,0 +1,798 @@
+#!/usr/bin/env python3
+"""Read-only checker for the edge-llm offline artifact manifest.
+
+Schema: edge-llm-artifacts/1 (scripts/usb-build/artifacts.json).
+
+Subcommands:
+  validate            Check schema, allowed values and path safety. A bundle
+                      directory belongs to one artifact: two artifacts must
+                      not place their file in the same directory, because its
+                      single SHA256SUMS would have to match two
+                      bundle_files lists.
+  tsv                 Print the legacy models.tsv rows from the manifest.
+  plan                Deduped byte totals per architecture and per pack, plus
+                      null/unlocked items and license-review-pending items.
+  verify-kit <kit>    Read-only verification of a prepared kit tree.
+                      --full-hash also hashes each present file.
+
+Offline only: no network, no credential, no writes. verify-kit refuses to
+write anything inside the kit and never follows a symlink out of the tree.
+"""
+import argparse
+import errno
+import hashlib
+import json
+import os
+import pathlib
+import re
+import sys
+
+SCHEMA = "edge-llm-artifacts/1"
+PACKS = ("core", "optional", "research")
+ARCHES = ("aarch64", "x86_64")
+# Used with fullmatch() only. With match() or search(), '$' also matches in
+# front of a trailing newline, and verify-kit then compared the whole string.
+HEX64 = re.compile(r"[0-9a-f]{64}")
+# Keys whose name looks like a credential are rejected anywhere in the tree.
+SECRET_KEY = re.compile(r"(?i)(api[_-]?key|secret|password|passwd|token|credential|private[_-]?key)")
+# Files whose name alone would look like a secret.
+SECRET_FILE = re.compile(r"(?i)(\.env$|\.pem$|id_rsa|secret|credential|\.key$)")
+# Everything a reader of the legacy tsv rows can take for the end of a column
+# or a row: the C0 and C1 control characters and the Unicode line separators.
+CONTROL_CHAR = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029|]")
+
+
+class ManifestError(Exception):
+    """A real failure that must make the command exit non-zero."""
+
+
+def _fail(msg):
+    raise ManifestError(msg)
+
+
+def load_manifest(path):
+    try:
+        data = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    except OSError as exc:
+        _fail(f"cannot read manifest {path}: {exc}")
+    except UnicodeDecodeError as exc:
+        # Raised by read_text() before there is any JSON to parse. It is a
+        # ValueError, which main() does not catch either.
+        _fail(f"manifest is not valid UTF-8: {exc}")
+    except json.JSONDecodeError as exc:
+        _fail(f"manifest is not valid JSON: {exc}")
+    if not isinstance(data, dict) or data.get("schema") != SCHEMA:
+        _fail(f"manifest schema must be {SCHEMA!r}")
+    return data
+
+
+def _walk_secret_keys(node, where="$"):
+    """Yield (path, key) for every mapping key that looks like a secret."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if isinstance(key, str) and SECRET_KEY.search(key):
+                yield where, key
+            yield from _walk_secret_keys(value, f"{where}.{key}")
+    elif isinstance(node, list):
+        for idx, value in enumerate(node):
+            yield from _walk_secret_keys(value, f"{where}[{idx}]")
+
+
+def _check_encodable(value, where):
+    # JSON accepts a lone surrogate such as "\ud800". It passes every other
+    # check, then os.stat() or print() raises UnicodeEncodeError, which
+    # main() does not catch.
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        _fail(f"{where}: lone surrogates are not allowed: {value!r}")
+
+
+def _walk_strings(node, where="$"):
+    """Yield (path, string) for every string in the tree, object keys included."""
+    if isinstance(node, str):
+        yield where, node
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            # Yielded before the paths that would embed it unchecked.
+            yield f"{where} key", key
+            yield from _walk_strings(value, f"{where}.{key}")
+    elif isinstance(node, list):
+        for idx, value in enumerate(node):
+            yield from _walk_strings(value, f"{where}[{idx}]")
+
+
+def _check_no_control(value, where):
+    # tsv prints the value inside a row, where a tab adds a column and a
+    # newline a row. NUL is checked first by the callers and keeps its message.
+    if CONTROL_CHAR.search(value):
+        _fail(f"{where}: control characters are not allowed: {value!r}")
+
+
+def _check_relpath(value, where):
+    if not isinstance(value, str) or not value:
+        _fail(f"{where}: expected a non-empty string path")
+    if value.startswith("/") or value.startswith("~") or (len(value) > 1 and value[1] == ":"):
+        _fail(f"{where}: absolute paths are not allowed: {value!r}")
+    if "\\" in value:
+        _fail(f"{where}: backslashes are not allowed: {value!r}")
+    if "\x00" in value:
+        _fail(f"{where}: NUL bytes are not allowed: {value!r}")
+    _check_no_control(value, where)
+    _check_encodable(value, where)
+    # Split on the raw separator so '.' and '..' segments are caught before
+    # PurePosixPath normalises them away.
+    for part in value.split("/"):
+        if part == "":
+            _fail(f"{where}: empty path segment: {value!r}")
+        if part in (".", ".."):
+            _fail(f"{where}: {part!r} segment is not allowed: {value!r}")
+    if SECRET_FILE.search(value):
+        _fail(f"{where}: secret-like path is not allowed: {value!r}")
+    return value
+
+
+def _check_bare_filename(value, where):
+    """A single path component: no separators, no '.'/'..', no braces, not secret-like."""
+    if not isinstance(value, str) or not value:
+        _fail(f"{where}: expected a non-empty bare filename")
+    if value in (".", ".."):
+        _fail(f"{where}: {value!r} is not a valid filename")
+    if "/" in value or "\\" in value:
+        _fail(f"{where}: separators are not allowed in a bare filename: {value!r}")
+    if value.startswith("~") or (len(value) > 1 and value[1] == ":"):
+        _fail(f"{where}: absolute paths are not allowed: {value!r}")
+    if "\x00" in value:
+        _fail(f"{where}: NUL bytes are not allowed: {value!r}")
+    _check_no_control(value, where)
+    _check_encodable(value, where)
+    # verify-kit expands {arch} in kit_path only. A filename or bundle file
+    # holding it is looked for under one name and stat'ed under another.
+    if "{" in value or "}" in value:
+        _fail(f"{where}: braces are not allowed in a bare filename: {value!r}")
+    if SECRET_FILE.search(value):
+        _fail(f"{where}: secret-like filename is not allowed: {value!r}")
+    return value
+
+
+def _uncovered_arches(art, target):
+    """Architectures art needs that a dependency or fallback does not provide."""
+    return ",".join(a for a in ARCHES
+                    if a in art["architectures"] and a not in target["architectures"])
+
+
+def _require(cond, where):
+    if not cond:
+        _fail(f"{where}: invalid value")
+
+
+def validate_manifest(data):
+    """Validate structure and return the artifact list. Raises ManifestError."""
+    # A lone surrogate is valid JSON at any site, and every string here can
+    # reach stdout or an error message. Only the path-like fields have a
+    # check of their own, so one elsewhere was printed and raised
+    # UnicodeEncodeError.
+    for where, text in _walk_strings(data):
+        _check_encodable(text, where)
+    if data.get("generated_from") is not None:
+        _check_relpath(data["generated_from"], "generated_from")
+    artifacts = data.get("artifacts")
+    _require(isinstance(artifacts, list) and artifacts, "artifacts: must be a non-empty list")
+    ids = set()
+    by_id = {}
+    by_name = {}
+    for idx, art in enumerate(artifacts):
+        where = f"artifacts[{idx}]"
+        _require(isinstance(art, dict), f"{where}: must be an object")
+        aid = art.get("id")
+        _require(isinstance(aid, str) and re.match(r"^[a-z0-9][a-z0-9-]*$", aid or ""),
+                 f"{where}.id: invalid id {aid!r}")
+        # '$' also matches in front of a trailing newline, and plan and
+        # verify-kit start their rows with the id.
+        _check_no_control(aid, f"{where}.id")
+        _require(aid not in ids, f"{where}.id: duplicate id {aid!r}")
+        ids.add(aid)
+        by_id[aid] = art
+        for field in ("repo", "filename"):
+            _require(isinstance(art.get(field), str) and art.get(field),
+                     f"{where}.{field}: must be a non-empty string")
+        # A repo is a relative path such as owner/name, with or without a
+        # slash: no absolute path, backslash, '.'/'..' or empty segment, and
+        # nothing secret-like.
+        _check_relpath(art["repo"], f"{where}.repo")
+        _check_bare_filename(art.get("filename"), f"{where}.filename")
+        by_name.setdefault(art["filename"], art)
+        # revision, sha256 and bytes may be null, and the checks below read an
+        # omitted key as one. plan and verify-kit read them by subscript, so
+        # such a manifest passed validate and then raised an uncaught KeyError.
+        # The keys are required: not recorded is an explicit null.
+        for field in ("revision", "sha256", "bytes"):
+            _require(field in art, f"{where}.{field}: must be recorded as a value or null")
+        rev = art.get("revision")
+        # fullmatch(): '$' also matches in front of a trailing newline, and
+        # verify-kit then compared the whole string against SHA256SUMS.
+        _require(rev is None or (isinstance(rev, str)
+                                 and re.fullmatch(r"[0-9a-f]{7,64}", rev)),
+                 f"{where}.revision: must be null or a hex revision")
+        sha = art.get("sha256")
+        _require(sha is None or (isinstance(sha, str) and HEX64.fullmatch(sha)),
+                 f"{where}.sha256: must be null or 64 hex chars")
+        size = art.get("bytes")
+        _require(size is None or (isinstance(size, int) and not isinstance(size, bool) and size >= 0),
+                 f"{where}.bytes: must be null or a non-negative integer")
+        arches = art.get("architectures")
+        _require(isinstance(arches, list) and arches
+                 and all(a in ARCHES for a in arches),
+                 f"{where}.architectures: must be a non-empty subset of {ARCHES}")
+        profiles = art.get("profiles")
+        _require(isinstance(profiles, list) and profiles
+                 and all(isinstance(p, str) and p for p in profiles),
+                 f"{where}.profiles: must be a non-empty list of strings")
+        # tsv prints each profile as the first field of a row.
+        for p_idx, profile in enumerate(profiles):
+            _check_no_control(profile, f"{where}.profiles[{p_idx}]")
+        _check_relpath(art.get("kit_path"), f"{where}.kit_path")
+        if "{arch}" not in art["kit_path"]:
+            _fail(f"{where}.kit_path: must contain the '{{arch}}' placeholder: {art['kit_path']!r}")
+        # {arch} is the only placeholder. Any other brace would name a
+        # literal path that no kit build produces and fail later as MISSING.
+        stray = art["kit_path"].replace("{arch}", "")
+        if "{" in stray or "}" in stray:
+            _fail(f"{where}.kit_path: braces are only allowed for the '{{arch}} "
+                  f"placeholder: {art['kit_path']!r}")
+        parts = pathlib.PurePosixPath(art["kit_path"]).parts
+        # The file must sit in a bundle directory below the kit root and the
+        # last segment must be the model, so the presence check, stat and
+        # hash all name the same file.
+        _require(len(parts) >= 2,
+                 f"{where}.kit_path: must place the file in a bundle directory "
+                 f"below the kit root: {art['kit_path']!r}")
+        _require(parts[-1] == art["filename"],
+                 f"{where}.kit_path: must end with the artifact filename "
+                 f"{art['filename']!r}: {art['kit_path']!r}")
+        bundle = art.get("bundle_files")
+        _require(isinstance(bundle, list) and bundle
+                 and all(isinstance(b, str) for b in bundle),
+                 f"{where}.bundle_files: must be a non-empty list of bare filenames")
+        for b_idx, b in enumerate(bundle):
+            _check_bare_filename(b, f"{where}.bundle_files[{b_idx}]")
+        _require(art["filename"] in bundle,
+                 f"{where}.bundle_files: must include the model filename")
+        _require(art.get("pack") in PACKS, f"{where}.pack: must be one of {PACKS}")
+        _require(art.get("status") in ("locked", "unlocked"),
+                 f"{where}.status: must be 'locked' or 'unlocked'")
+        if art["status"] == "locked":
+            # verify-kit treats a null sha256 as UNLOCKED, so a locked
+            # artifact must carry everything the lock is based on.
+            _require(sha is not None and size is not None and rev is not None,
+                     f"{where}.status: a locked artifact must record "
+                     f"sha256, bytes and revision")
+        fallback = art.get("fallback")
+        if fallback is not None:
+            _require(isinstance(fallback, str), f"{where}.fallback: must be null or a string")
+        license_ = art.get("license")
+        _require(isinstance(license_, dict), f"{where}.license: must be an object")
+        _require(isinstance(license_.get("id"), str) and license_["id"],
+                 f"{where}.license.id: must be a non-empty string")
+        _require(license_.get("review") in ("verified", "pending"),
+                 f"{where}.license.review: must be 'verified' or 'pending'")
+        evidence = art.get("evidence")
+        _require(isinstance(evidence, list), f"{where}.evidence: must be a list")
+        for e_idx, ev in enumerate(evidence):
+            _require(isinstance(ev, dict) and isinstance(ev.get("kind"), str)
+                     and isinstance(ev.get("ref"), str),
+                     f"{where}.evidence[{e_idx}]: needs string kind and ref")
+            _check_relpath(ev["ref"], f"{where}.evidence[{e_idx}].ref")
+        deps = art.get("dependencies")
+        _require(isinstance(deps, list) and all(isinstance(d, str) for d in deps),
+                 f"{where}.dependencies: must be a list of ids")
+        _require(isinstance(art.get("standalone_load"), bool),
+                 f"{where}.standalone_load: must be a JSON true or false")
+
+    # Dependencies must resolve, must not cycle, and adapters must not be standalone.
+    for aid, art in by_id.items():
+        for dep in art["dependencies"]:
+            _require(dep in by_id, f"{aid}: dependency {dep!r} is not a known artifact")
+            _require(dep != aid, f"{aid}: cannot depend on itself")
+            _require(by_id[dep]["standalone_load"],
+                     f"{aid}: dependency {dep!r} must itself be standalone_load")
+            # A base built for fewer architectures cannot carry this artifact.
+            gap = _uncovered_arches(art, by_id[dep])
+            _require(not gap,
+                     f"{aid}: dependency {dep!r} does not provide architecture {gap}")
+        if not art["standalone_load"]:
+            _require(art["dependencies"],
+                     f"{aid}: non-standalone artifact must declare a base dependency")
+        # A standalone artifact must not depend on anything, and a LoRA/adapter
+        # (by id or filename) can never be loaded on its own.
+        is_adapter = ("lora" in aid.lower() or "lora" in art["filename"].lower()
+                      or "adapter" in aid.lower() or "adapter" in art["filename"].lower())
+        if art["standalone_load"]:
+            _require(not art["dependencies"],
+                     f"{aid}: standalone artifact must not declare dependencies")
+        if is_adapter:
+            _require(not art["standalone_load"],
+                     f"{aid}: LoRA/adapter artifact must not be standalone_load")
+        # A non-null fallback must name a standalone artifact by filename.
+        fb = art.get("fallback")
+        if fb is not None:
+            _require(fb != art["filename"],
+                     f"{aid}: fallback {fb!r} must not be the artifact's own filename")
+            _require(fb in by_name,
+                     f"{aid}: fallback {fb!r} is not a known artifact filename")
+            _require(by_name[fb]["standalone_load"],
+                     f"{aid}: fallback {fb!r} must be a standalone_load artifact")
+            gap = _uncovered_arches(art, by_name[fb])
+            _require(not gap, f"{aid}: fallback {fb!r} does not provide architecture {gap}")
+        # Cycle detection (iterative DFS).
+    for start in by_id:
+        stack = [(start, iter(by_id[start]["dependencies"]))]
+        seen = set()
+        while stack:
+            node, it = stack[-1]
+            try:
+                nxt = next(it)
+            except StopIteration:
+                stack.pop()
+                seen.discard(node)
+                continue
+            if nxt == start:
+                _fail(f"dependency cycle through {start!r}")
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append((nxt, iter(by_id[nxt]["dependencies"])))
+
+    # Secret-like keys anywhere are rejected.
+    for where, key in _walk_secret_keys(data):
+        _fail(f"{where}: secret-like key {key!r} is not allowed")
+
+    # Filename collision guard.
+    seen_names = {}
+    for art in artifacts:
+        name = art["filename"]
+        if name in seen_names:
+            _fail(f"duplicate filename {name!r} in {seen_names[name]!r} and {art['id']!r}")
+        seen_names[name] = art["id"]
+
+    # Shared bundle directory guard. Two artifacts in one directory would read
+    # the same SHA256SUMS against two different bundle_files lists, so no
+    # checksum file could pass both. The layout is rejected here instead of
+    # being verified against a union of the two lists.
+    seen_dirs = {}
+    for art in artifacts:
+        bundle_dir = pathlib.PurePosixPath(art["kit_path"]).parent
+        if bundle_dir in seen_dirs:
+            _fail(f"duplicate bundle directory {str(bundle_dir)!r} in "
+                  f"{seen_dirs[bundle_dir]!r} and {art['id']!r}: a bundle "
+                  f"directory belongs to one artifact")
+        seen_dirs[bundle_dir] = art["id"]
+
+    # Manifest profiles must line up with the artifact profile lists exactly.
+    declared = []
+    for art in artifacts:
+        for profile in art["profiles"]:
+            if profile in declared:
+                _fail(f"profiles: artifact {art['id']!r} repeats profile {profile!r}")
+            declared.append(profile)
+    top = data.get("profiles")
+    if top is not None:
+        _require(isinstance(top, list) and all(isinstance(p, str) and p for p in top),
+                 "profiles: top-level list must be a list of non-empty strings")
+        if sorted(top) != sorted(declared):
+            _fail("profiles: top-level profile list disagrees with artifact profiles")
+    return artifacts
+
+
+def legacy_tsv(artifacts):
+    lines = ["# profile|repo|filename"]
+    for art in artifacts:
+        for profile in art["profiles"]:
+            lines.append(f"{profile}|{art['repo']}|{art['filename']}")
+    return "\n".join(lines)
+
+
+def cmd_validate(args):
+    data = load_manifest(args.manifest)
+    artifacts = validate_manifest(data)
+    print(f"OK {SCHEMA}: {len(artifacts)} artifacts")
+    return 0
+
+
+def cmd_tsv(args):
+    data = load_manifest(args.manifest)
+    artifacts = validate_manifest(data)
+    print(legacy_tsv(artifacts))
+    return 0
+
+
+def _dedup_total(artifacts, key):
+    """Sum bytes per unique (filename, key) so shared artifacts count once."""
+    seen = {}
+    for art in artifacts:
+        if art["bytes"] is None:
+            continue
+        marker = (art["filename"], key(art))
+        seen[marker] = art["bytes"]
+    return sum(seen.values())
+
+
+def cmd_plan(args):
+    data = load_manifest(args.manifest)
+    artifacts = validate_manifest(data)
+    print(f"schema {SCHEMA}: {len(artifacts)} artifacts")
+    print("per-architecture deduped bytes:")
+    for arch in ARCHES:
+        selected = [a for a in artifacts if arch in a["architectures"]]
+        total = _dedup_total(selected, lambda a, arch=arch: arch)
+        print(f"  {arch}: {len(selected)} artifacts, {total} bytes")
+    print("per-pack deduped bytes:")
+    for pack in PACKS:
+        selected = [a for a in artifacts if a["pack"] == pack]
+        total = _dedup_total(selected, lambda a, pack=pack: pack)
+        print(f"  {pack}: {len(selected)} artifacts, {total} bytes")
+    nulls = [a["id"] for a in artifacts
+             if a["sha256"] is None or a["bytes"] is None or a["revision"] is None
+             or a["status"] != "locked"]
+    print(f"null/unlocked items: {len(nulls)}")
+    for aid in nulls:
+        print(f"  {aid}: null field(s) or unlocked")
+    pending = [a["id"] for a in artifacts if a["license"]["review"] != "verified"]
+    print(f"license review pending: {len(pending)}")
+    for aid in pending:
+        art = next(a for a in artifacts if a["id"] == aid)
+        print(f"  {aid}: {art['license']['id']} review={art['license']['review']}")
+    return 0
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _is_within(root, candidate):
+    try:
+        candidate.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _printable(text):
+    """Text that UTF-8 can encode, so print() cannot raise on it.
+
+    A kit path or an on-disk name holding bytes that are not valid UTF-8
+    arrives from the filesystem as a lone surrogate. It is shown as a
+    backslash escape (\\udcXX) instead.
+    """
+    return str(text).encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _snapshot(root):
+    """Fingerprint of the tree (path, type, size, mtime) without reading contents.
+
+    Every entry below root counts, an ordinary directory included: an empty
+    one has no other entry that could record it. A symlink is recorded as the
+    link alone and its target is never visited.
+    """
+    entries = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        for name in sorted(filenames):
+            full = pathlib.Path(dirpath) / name
+            rel = str(full.relative_to(root))
+            if full.is_symlink():
+                entries.append((rel, "link", os.readlink(full)))
+                continue
+            st = full.lstat()
+            entries.append((rel, "file", st.st_size, st.st_mtime_ns))
+        for name in sorted(dirnames):
+            full = pathlib.Path(dirpath) / name
+            rel = str(full.relative_to(root))
+            if full.is_symlink():
+                entries.append((rel, "link", os.readlink(full)))
+            else:
+                entries.append((rel, "dir"))
+    return entries
+
+
+def _kit_paths(kit, kit_path):
+    """Yield (arch, bundle_dir, model_path, sums) for an {arch} kit_path."""
+    for arch in ARCHES:
+        expanded = kit_path.replace("{arch}", arch)
+        rel = pathlib.PurePosixPath(expanded)
+        bundle_dir = kit.joinpath(*rel.parts[:-1])
+        model_path = kit.joinpath(*rel.parts)
+        yield arch, bundle_dir, model_path, bundle_dir / "SHA256SUMS"
+
+
+def _within_or_none(kit, path):
+    """Return None when the path is proven to resolve inside the kit.
+
+    Anything else, including a symlink loop or a path that cannot be
+    resolved, is returned as an escape. This fails closed and never raises.
+    """
+    try:
+        os.stat(path)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return path
+    except ValueError:
+        # Not an OSError: os.stat() raises UnicodeEncodeError for a path it
+        # cannot encode and ValueError for one with a NUL byte.
+        return path
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return path
+    return None if _is_within(kit, resolved) else path
+
+
+def _symlinks_under(root):
+    """List every symlink below root, following none of them."""
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in dirnames + filenames:
+            full = pathlib.Path(dirpath) / name
+            if full.is_symlink():
+                found.append(full)
+    return found
+
+
+def _read_sums(sums):
+    """Parse a SHA256SUMS file into ({name: digest}, problems).
+
+    A line is what sha256sum writes: "<digest>", one space, a mode marker (a
+    space, or '*' for binary), then the filename up to the end of the line.
+    Spaces inside the filename are part of it. A non-blank line of another
+    shape, or one that repeats a filename, is returned as a problem instead
+    of being ignored. The first entry for a repeated filename is the one kept.
+    """
+    recorded = {}
+    problems = []
+    try:
+        # Strict. errors="replace" turns a byte that is not UTF-8 into U+FFFD,
+        # which a manifest filename may legitimately contain, and the record
+        # then passed for a file of that name.
+        text = sums.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return {}, [f"SHA256SUMS is not valid UTF-8 (byte {exc.start})"]
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        digest, space, rest = line.partition(" ")
+        if not space or rest[:1] not in (" ", "*") or len(rest) < 2:
+            problems.append(f"malformed SHA256SUMS line {number}")
+            continue
+        name = rest[1:]
+        if name in recorded:
+            problems.append(f"duplicate SHA256SUMS entry for {name!r} on line {number}")
+            continue
+        recorded[name] = digest
+    return recorded, problems
+
+
+def _hash_mismatch(label, path, digest, report):
+    """Hash path and report it when its SHA256SUMS digest disagrees.
+
+    Returns True when a problem was reported. The caller has already made
+    sure the path resolves inside the kit.
+    """
+    actual = _sha256_file(path)
+    if actual != digest:
+        report(f"MISMATCH {label}: {path.name} hash {actual} != SHA256SUMS {digest}")
+        return True
+    return False
+
+
+def cmd_verify_kit(args):
+    data = load_manifest(args.manifest)
+    artifacts = validate_manifest(data)
+    kit = pathlib.Path(args.kit)
+    if not kit.is_absolute():
+        kit = pathlib.Path.cwd() / kit
+    try:
+        kit = kit.resolve()
+    except (OSError, RuntimeError) as exc:
+        _fail(f"cannot resolve kit path {kit}: {exc}")
+    if not kit.is_dir():
+        _fail(f"kit is not a directory: {kit}")
+
+    before = _snapshot(kit)
+    problems = 0
+
+    def report(msg):
+        nonlocal problems
+        # A problem line can carry an on-disk name or the kit path.
+        print(_printable(msg))
+        problems += 1
+
+    # Every location the manifest names, for both architectures, whether or
+    # not the artifact declares that architecture. A declared location is
+    # expected on disk and is never reported as extra.
+    locations = []
+    declared_dirs = set()
+    expected_paths = set()
+    for art in artifacts:
+        for arch, bundle_dir, model_path, sums in _kit_paths(kit, art["kit_path"]):
+            locations.append((art, arch, bundle_dir, model_path, sums))
+            if arch in art["architectures"]:
+                declared_dirs.add(bundle_dir)
+                expected_paths.update(bundle_dir / extra for extra in art["bundle_files"])
+                expected_paths.add(sums)
+
+    for art, arch, bundle_dir, model_path, sums in locations:
+        # Verify every architecture the artifact declares, not just one path.
+        if arch not in art["architectures"]:
+            continue
+        label = f"{art['id']}[{arch}]"
+        # Refuse to read through any symlink that escapes the kit. Check the
+        # bundle dir, the checksum record, the model and every bundle file
+        # unconditionally (an ancestor dir may be the symlink).
+        escape = None
+        for candidate in [bundle_dir, sums, model_path] + \
+                [bundle_dir / extra for extra in art["bundle_files"]]:
+            escape = _within_or_none(kit, candidate)
+            if escape is not None:
+                break
+        if escape is not None:
+            report(f"ESCAPE {label}: symlink leaves the kit or cannot be "
+                   f"resolved: {escape}")
+            continue
+        missing = [extra for extra in art["bundle_files"]
+                   if not (bundle_dir / extra).is_file()]
+        if missing or not sums.is_file():
+            detail = "" if not missing else " missing=" + ",".join(missing)
+            if not sums.is_file():
+                detail += " (no SHA256SUMS)"
+            report(f"MISSING {label}: {art['kit_path']}{detail}")
+            if args.full_hash and sums.is_file():
+                # The bundle is incomplete, not empty. A file that is present
+                # and has a record is still hashed, so a corrupted helper is
+                # reported beside the missing model instead of once the model
+                # is restored. Only a check with no input is skipped: a missing
+                # file, or one without a record.
+                recorded, sum_problems = _read_sums(sums)
+                for problem in sum_problems:
+                    report(f"MISMATCH {label}: {problem}")
+                for extra in art["bundle_files"]:
+                    if extra not in missing and extra in recorded:
+                        _hash_mismatch(label, bundle_dir / extra, recorded[extra], report)
+            continue
+
+        recorded, sum_problems = _read_sums(sums)
+        mismatch = bool(sum_problems)
+        for problem in sum_problems:
+            report(f"MISMATCH {label}: {problem}")
+        if set(recorded) != set(art["bundle_files"]):
+            report(f"MISMATCH {label}: SHA256SUMS entries {sorted(recorded)} "
+                   f"!= bundle_files {sorted(art['bundle_files'])}")
+            mismatch = True
+        for name, digest in recorded.items():
+            if not HEX64.fullmatch(digest):
+                report(f"MISMATCH {label}: SHA256SUMS entry for {name!r} "
+                       f"is not 64 hex chars: {digest!r}")
+                mismatch = True
+
+        # The recorded model hash is compared with the manifest whenever the
+        # manifest has one. The size check does not depend on the hash.
+        if art["sha256"] is not None and recorded.get(art["filename"]) != art["sha256"]:
+            report(f"MISMATCH {label}: SHA256SUMS {art['filename']} "
+                   f"{recorded.get(art['filename'])} != manifest {art['sha256']}")
+            mismatch = True
+        if art["bytes"] is not None:
+            size = model_path.stat().st_size
+            if size != art["bytes"]:
+                report(f"MISMATCH {label}: {art['filename']} size "
+                       f"{size} != manifest {art['bytes']}")
+                mismatch = True
+
+        if args.full_hash:
+            # Hash every bundle file, the model included, against its
+            # SHA256SUMS entry. Where the manifest hash equals that entry,
+            # the same digest settles both comparisons.
+            for extra in art["bundle_files"]:
+                if _hash_mismatch(label, bundle_dir / extra, recorded.get(extra), report):
+                    mismatch = True
+
+        if art["sha256"] is None:
+            print(f"UNLOCKED {label}: no sha256 recorded in manifest")
+        if not mismatch:
+            print(f"OK {label}: {art['kit_path']}")
+
+    # Report what the kit holds that the manifest does not declare: any entry
+    # of any type inside a declared bundle dir, and a bundle dir built for an
+    # architecture the artifact does not declare.
+    scanned = set()
+    for art, arch, bundle_dir, _model, _sums in locations:
+        if bundle_dir in scanned:
+            continue
+        scanned.add(bundle_dir)
+        label = f"{art['id']}[{arch}]"
+        # Never list a directory that leaves the kit or cannot be resolved: it
+        # is reported as an escape instead, by its own path and never by what
+        # the link points to. A declared one was already reported as ESCAPE
+        # above. One built for an architecture the artifact does not declare
+        # was skipped by that loop, so it is reported here; absent, it is fine.
+        escape = _within_or_none(kit, bundle_dir)
+        if escape is not None:
+            if bundle_dir not in declared_dirs:
+                report(f"ESCAPE {label}: symlink leaves the kit or cannot be "
+                       f"resolved: {escape}")
+            continue
+        if not bundle_dir.is_dir():
+            continue
+        links = []
+        if bundle_dir not in declared_dirs:
+            report(f"EXTRA {bundle_dir.relative_to(kit)}/ "
+                   f"(not declared for {arch} by {art['id']})")
+            links = _symlinks_under(bundle_dir)
+        else:
+            for child in sorted(bundle_dir.iterdir()):
+                if child in expected_paths:
+                    continue
+                if _within_or_none(kit, child) is not None:
+                    report(f"ESCAPE {label}: symlink leaves the kit or cannot "
+                           f"be resolved: {child}")
+                    continue
+                report(f"EXTRA {child.relative_to(kit)} (not in any bundle_files)")
+                if child.is_dir():
+                    links.extend(_symlinks_under(child))
+        for link in links:
+            if _within_or_none(kit, link) is not None:
+                report(f"ESCAPE {label}: symlink leaves the kit or cannot be "
+                       f"resolved: {link}")
+
+    after = _snapshot(kit)
+    if after != before:
+        report("ERROR: kit tree changed during verification")
+    print(f"verify-kit: {problems} problem(s)")
+    return 1 if problems else 0
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="usb_manifest.py",
+        description="Read-only, offline checker for the edge-llm artifact manifest.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add_manifest(p):
+        p.add_argument("--manifest", default=str(pathlib.Path(__file__).resolve().parent
+                                                / "usb-build" / "artifacts.json"),
+                       help="path to artifacts.json")
+
+    add_manifest(sub.add_parser("validate", help="validate schema and path safety"))
+    add_manifest(sub.add_parser("tsv", help="print legacy models.tsv rows"))
+    add_manifest(sub.add_parser("plan", help="deduped byte totals and review items"))
+
+    verify = sub.add_parser("verify-kit", help="read-only verification of a kit tree")
+    add_manifest(verify)
+    verify.add_argument("kit", help="path to the prepared kit root")
+    verify.add_argument("--full-hash", action="store_true",
+                        help="hash each present file and check it against its SHA256SUMS entry")
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    handlers = {
+        "validate": cmd_validate,
+        "tsv": cmd_tsv,
+        "plan": cmd_plan,
+        "verify-kit": cmd_verify_kit,
+    }
+    try:
+        return handlers[args.command](args)
+    except ManifestError as exc:
+        print(f"ERROR: {_printable(exc)}", file=sys.stderr)
+        return 2
+    except (OSError, RuntimeError) as exc:
+        print(f"ERROR: {_printable(exc)}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
