@@ -86,15 +86,20 @@ def rehearse_required_models(source):
     the kit's bundle directories are a superset of it. This follows that set
     through the module's syntax tree; nothing is executed. A name used for a
     model must be bound to a string constant earlier in the file. The set may
-    only be assigned a literal, gain members through `|=`, .add() or
-    .update(), be handed to sorted() and sit on the right of that one
-    assertion. Any other use raises, so a model named in a new way fails the
-    test instead of being left out of it.
+    only be assigned a literal, by a top-level statement, gain members
+    through `|=`, .add() or .update(), be handed to sorted() and sit on the
+    right of that one assertion. Any other use raises, so a model named in a
+    new way fails the test instead of being left out of it.
 
     What comes back is the set as it stands at that assertion. The file is
     read in source order, and a change to the set written at or after the
     assertion raises the same way: the rehearsal would go on to use a set
     that was never checked.
+
+    Source order is execution order only at top level. A member gained inside
+    a branch or a loop is read as gained. An assignment there raises instead:
+    read as if it ran on every path, it dropped such a member on the paths
+    that skip it, and which paths run is not read here.
     """
     def unreadable(node, target):
         return AssertionError(f"rehearse.py line {node.lineno}: cannot read how "
@@ -154,6 +159,13 @@ def rehearse_required_models(source):
                     continue
                 name = targets[0].id
                 if name == target:
+                    # Only as a top-level statement, where source order is
+                    # execution order. Whether one inside a branch, a loop or
+                    # a function body runs is not read here, and reading it as
+                    # if it always ran dropped a member gained on a path that
+                    # skips it.
+                    if node is not stmt:
+                        raise unreadable(node, target)
                     only_before_assertion(node)
                     required[:] = items(node.value)
                     understood.add(id(targets[0]))
@@ -296,6 +308,35 @@ class TestSyncWithLegacyLists(unittest.TestCase):
         with self.assertRaises(AssertionError):
             rehearse_required_models(
                 source + '\n    expected = {"Qwen3.5-0.8B-Q4_K_M.gguf"}\n')
+
+    def test_rehearse_reader_refuses_a_nested_reset(self):
+        # Branches of one `if` never both run, but the reader read them one
+        # after the other. In source order the reset in the `else` came after
+        # the model the nested `if` gained, so the reader dropped that model
+        # and returned the known ones: the check passed, although on the path
+        # that adds the model the assertion requires it. Whether an assignment
+        # inside a branch, a loop, a try, a with or a function runs is not
+        # read, so each of them raises instead.
+        add = 'expected.add("unlisted-model.gguf")'
+        reset = 'expected = {"Qwen3.5-0.8B-Q4_K_M.gguf"}'
+        for scope, statement in (
+                ("if/else", f'if mode == "full":\n    if arch == "x86_64":\n        {add}\n'
+                            f'else:\n    {reset}'),
+                ("for", f'if mode == "full":\n    {add}\nfor model in missing:\n    {reset}'),
+                ("try/except", f'if mode == "full":\n    {add}\ntry:\n    work()\n'
+                               f'except OSError:\n    {reset}'),
+                ("with", f'if mode == "full":\n    {add}\n'
+                         f'with open("models.txt") as f:\n    {reset}'),
+                ("def", f'if mode == "full":\n    {add}\ndef later():\n    {reset}')):
+            with self.subTest(scope=scope):
+                with self.assertRaises(AssertionError) as refused:
+                    rehearse_required_models(rehearsal_source(statement))
+                self.assertIn("cannot read how 'expected' is used", str(refused.exception))
+        # At top level the reset runs on every path, so it is still read, and
+        # the model the branch gained is dropped, as it is in the rehearsal.
+        top_level = rehearsal_source(f'if mode == "full":\n    {add}\n{reset}')
+        self.assertEqual(rehearse_required_models(top_level), {"Qwen3.5-0.8B-Q4_K_M.gguf"})
+        self.assert_manifest_covers(top_level)
 
     def test_rehearse_reader_sees_every_way_of_requiring_a_model(self):
         source = (SCRIPTS / "usb-build" / "rehearse.py").read_text(encoding="utf-8")
