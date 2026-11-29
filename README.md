@@ -57,6 +57,10 @@ bash prepare-usb.sh --usb /media/$USER/WORKSHOP \
   --include-k11 --k11-models all --accept-noncommercial
 
 # Verify the optional pack without network:
+# Verify the default pack (Bonsai, Inkling and Qwen):
+python3 scripts/k11_usb_pack.py --usb /media/$USER/WORKSHOP \
+  --models bonsai,inkling,qwen --verify-only
+# Only if you also downloaded TwIL:
 python3 scripts/k11_usb_pack.py --usb /media/$USER/WORKSHOP \
   --models all --verify-only
 ```
