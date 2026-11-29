@@ -10,6 +10,11 @@ Subcommands:
                       single SHA256SUMS would have to match two
                       bundle_files lists.
   tsv                 Print the legacy models.tsv rows from the manifest.
+  v2-rows             Print profile|repo|filename|arch_csv rows for the v2
+                      consumers. Reads the manifest when it is present; falls
+                      back to models.tsv only when the manifest path is absent.
+                      An existing but unreadable or invalid manifest fails
+                      closed (nonzero, empty stdout) and never falls back.
   plan                Deduped byte totals per architecture and per pack, plus
                       null/unlocked items and license-review-pending items.
   verify-kit <kit>    Read-only verification of a prepared kit tree.
@@ -391,6 +396,74 @@ def legacy_tsv(artifacts):
     return "\n".join(lines)
 
 
+# The v2 consumers (prepare-usb.sh, build-arm64-cross.sh, rehearse.py) read
+# their catalog through load_v2_rows(). The manifest is authoritative when it
+# is present; models.tsv is a fallback for a tree that predates the manifest.
+# A manifest that exists but cannot be read or fails validation is an error,
+# never a reason to fall back: a half-written or corrupt manifest must stop the
+# build, not silently publish the wrong set.
+DEFAULT_MANIFEST = pathlib.Path(__file__).resolve().parent / "usb-build" / "artifacts.json"
+DEFAULT_TSV = pathlib.Path(__file__).resolve().parent / "usb-build" / "models.tsv"
+
+
+def _tsv_rows(tsv_path):
+    """Legacy models.tsv rows as (profile, repo, filename, arch_csv).
+
+    The architecture rule that used to live in each consumer is centralised
+    here: k11 (the x86_64-only Gemma profile) applies to x86_64 alone; every
+    other current row applies to both architectures.
+    """
+    try:
+        text = pathlib.Path(tsv_path).read_text(encoding="utf-8")
+    except OSError as exc:
+        _fail(f"cannot read models.tsv {tsv_path}: {exc}")
+    except UnicodeDecodeError as exc:
+        _fail(f"models.tsv is not valid UTF-8: {exc}")
+    rows = []
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("|")
+        if len(parts) != 3:
+            _fail(f"models.tsv: malformed row {line!r}")
+        profile, repo, filename = parts
+        arch_csv = "x86_64" if profile == "k11" else "aarch64,x86_64"
+        rows.append((profile, repo, filename, arch_csv))
+    return rows
+
+
+def load_v2_rows(manifest_path=None, tsv_path=None):
+    """Ordered catalog rows for the v2 consumers.
+
+    Returns a list of (profile, repo, filename, arch_csv). The manifest is used
+    when its path exists (lstat succeeds); models.tsv is read only when the
+    manifest path is absent. A manifest path that exists but is a dangling
+    symlink, a directory, unreadable, or invalid JSON/schema raises
+    ManifestError, so the caller exits nonzero with empty stdout.
+    """
+    manifest_path = DEFAULT_MANIFEST if manifest_path is None else pathlib.Path(manifest_path)
+    tsv_path = DEFAULT_TSV if tsv_path is None else pathlib.Path(tsv_path)
+    try:
+        st = os.lstat(manifest_path)
+    except FileNotFoundError:
+        return _tsv_rows(tsv_path)
+    except OSError as exc:
+        _fail(f"cannot inspect manifest {manifest_path}: {exc}")
+    # lstat() follows no link: a dangling symlink, a directory or any other
+    # non-regular file is present but unusable, and must fail closed.
+    import stat as _stat
+    if not _stat.S_ISREG(st.st_mode):
+        _fail(f"manifest path is not a regular file: {manifest_path}")
+    data = load_manifest(manifest_path)
+    artifacts = validate_manifest(data)
+    rows = []
+    for art in artifacts:
+        arch_csv = ",".join(art["architectures"])
+        for profile in art["profiles"]:
+            rows.append((profile, art["repo"], art["filename"], arch_csv))
+    return rows
+
+
 def cmd_validate(args):
     data = load_manifest(args.manifest)
     artifacts = validate_manifest(data)
@@ -402,6 +475,13 @@ def cmd_tsv(args):
     data = load_manifest(args.manifest)
     artifacts = validate_manifest(data)
     print(legacy_tsv(artifacts))
+    return 0
+
+
+def cmd_v2_rows(args):
+    rows = load_v2_rows(args.manifest, args.tsv)
+    for profile, repo, filename, arch_csv in rows:
+        print(f"{profile}|{repo}|{filename}|{arch_csv}")
     return 0
 
 
@@ -765,6 +845,11 @@ def build_parser():
 
     add_manifest(sub.add_parser("validate", help="validate schema and path safety"))
     add_manifest(sub.add_parser("tsv", help="print legacy models.tsv rows"))
+    v2 = sub.add_parser("v2-rows",
+                        help="print profile|repo|filename|arch_csv rows for v2 consumers")
+    add_manifest(v2)
+    v2.add_argument("--tsv", default=str(DEFAULT_TSV),
+                    help="path to models.tsv fallback (used only when the manifest is absent)")
     add_manifest(sub.add_parser("plan", help="deduped byte totals and review items"))
 
     verify = sub.add_parser("verify-kit", help="read-only verification of a kit tree")
@@ -781,6 +866,7 @@ def main(argv=None):
     handlers = {
         "validate": cmd_validate,
         "tsv": cmd_tsv,
+        "v2-rows": cmd_v2_rows,
         "plan": cmd_plan,
         "verify-kit": cmd_verify_kit,
     }

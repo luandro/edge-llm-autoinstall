@@ -17,6 +17,13 @@ CACHE="$KIT/.build-cache"
 command -v docker qemu-aarch64-static >/dev/null || { echo 'Need docker and qemu-aarch64-static' >&2; exit 1; }
 [[ -f "$CACHE/sources.lock" ]] || { echo 'Prepare the kit first (prepare-usb.sh)' >&2; exit 1; }
 mapfile -t rev < "$CACHE/sources.lock"
+# Load and validate the catalog before any Docker build or output. The manifest
+# is authoritative; an absent manifest falls back to models.tsv, and an
+# existing-but-invalid manifest fails closed here.
+if ! catalog="$(python3 "$REPO/scripts/usb_manifest.py" v2-rows)"; then
+  echo 'Could not read the artifact catalog (manifest or models.tsv).' >&2
+  exit 1
+fi
 mkdir -p "$OUT"
 if [[ ! -f "$OUT/SHA256SUMS" ]]; then
   docker build --platform linux/amd64 -f "$HERE/usb-build/Dockerfile.cross-arm64" --target export \
@@ -32,16 +39,20 @@ qemu-aarch64-static -L "$SYSROOT" "$OUT/llama-server" --version 2>&1 | sed -n '1
 qemu-aarch64-static -L "$SYSROOT" "$OUT/whisper-cli" --help 2>&1 | sed -n '1,3p'
 cd "$REPO"
 source scripts/usb-common.sh
-# Mirror models.tsv for aarch64: all safe profiles except k11. LFM3 entries are
+# Mirror the aarch64 catalog: every LLM row whose architectures include aarch64,
+# deduplicated by filename in first-seen order (the two Qwen 4B profiles share
+# one file). k11 is x86_64-only, so it never appears here. LFM3 entries are
 # included only because the operator approved the LFM-1.0 terms (2026-11-28).
-for pair in 'pi4:Qwen3.5-0.8B-Q4_K_M.gguf' 'pi8:Qwen3.5-2B-Q4_K_M.gguf' \
-            'pi16:Qwen3.5-4B-Q4_K_M.gguf' \
-            'lfm3:LFM3-1.7B-Q4_K_M.gguf' \
-            'lfm3-lora:LFM3-1.7B-harbor-hermes-lora-F16.gguf'; do
-  model="${pair#*:}"
+declare -A seen_models=()
+while IFS='|' read -r profile repo model arch_csv; do
+  [[ -n "$profile" ]] || continue
+  [[ ",$arch_csv," == *",aarch64,"* ]] || continue
+  [[ "$profile" == stt ]] && continue
+  [[ -n "${seen_models[$model]:-}" ]] && continue
+  seen_models[$model]=1
   usb_publish "$KIT/portable/aarch64/llm/$model" "$OUT/llama-server" \
     "$CACHE/models/$model" llama-server "$model"
-done
+done <<< "$catalog"
 usb_publish "$KIT/portable/aarch64/stt" "$OUT/whisper-cli" "$CACHE/models/ggml-base.bin" \
   whisper-cli ggml-base.bin
 mkdir -p "$KIT/provenance/aarch64"

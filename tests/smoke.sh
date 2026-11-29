@@ -149,10 +149,27 @@ done
 echo 'PASS: LFM3 Hermes Pi/NUC plans'
 
 # Artifact manifest: read-only, offline checker and its unittest suite.
-python3 -m py_compile scripts/usb_manifest.py tests/test_usb_manifest.py
+python3 -m py_compile scripts/usb_manifest.py scripts/usb-build/rehearse.py tests/test_usb_manifest.py
 python3 -m unittest tests.test_usb_manifest >/dev/null
 echo 'PASS: artifact manifest unittest suite'
 
+# v2 consumers read the merged manifest, with a TSV fallback only when it is
+# absent. The v2-rows CLI must match the legacy TSV rows in manifest mode and
+# fail closed (nonzero, empty stdout) on an invalid manifest.
+v2rows="$(python3 scripts/usb_manifest.py v2-rows)"
+[[ "$(printf '%s\n' "$v2rows" | wc -l)" -eq 8 ]] || { echo 'FAIL: v2-rows count'; exit 1; }
+grep -Fq 'k11|unsloth/gemma-4-E4B-it-GGUF|gemma-4-E4B-it-Q4_K_M.gguf|x86_64' <<<"$v2rows" || { echo 'FAIL: v2-rows k11 arch'; exit 1; }
+grep -Fq 'pi4|unsloth/Qwen3.5-0.8B-GGUF|Qwen3.5-0.8B-Q4_K_M.gguf|aarch64,x86_64' <<<"$v2rows" || { echo 'FAIL: v2-rows pi4 arch'; exit 1; }
+# Absent manifest falls back to the TSV with identical ordered rows.
+fallback="$(python3 scripts/usb_manifest.py v2-rows --manifest "$tmp/absent.json")"
+[[ "$fallback" == "$v2rows" ]] || { echo 'FAIL: v2-rows fallback parity'; exit 1; }
+# An existing-but-invalid manifest fails closed even with a usable TSV present.
+printf '{not json' > "$tmp/bad.json"
+if out="$(python3 scripts/usb_manifest.py v2-rows --manifest "$tmp/bad.json" 2>/dev/null)"; then
+  echo 'FAIL: invalid manifest should fail closed'; exit 1
+fi
+[[ -z "$out" ]] || { echo 'FAIL: invalid manifest wrote stdout'; exit 1; }
+echo 'PASS: v2-rows manifest/fallback/fail-closed'
 # Optional K11 research bundle offline checks; no downloads/hardware needed.
 python3 -m py_compile scripts/k11_usb_pack.py scripts/serve_k11_pack.py
 k11_preview="$(python3 scripts/k11_usb_pack.py --dry-run --models bonsai,inkling,qwen)"
