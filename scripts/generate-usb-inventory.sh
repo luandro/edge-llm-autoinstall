@@ -18,9 +18,7 @@ esac
 # this: the shell would create the file before Python's 'before' snapshot.
 # Resolve the destination's parent so a symlinked path is judged by where it
 # really lands.
-out_parent="$(dirname "$out")"
-mkdir -p "$out_parent"
-out_parent="$(realpath -e "$out_parent")"
+out_parent="$(realpath -m "$(dirname "$out")")"
 out="$out_parent/$(basename "$out")"
 case "$out" in
   "$kit"|"$kit"/*)
@@ -28,11 +26,16 @@ case "$out" in
     exit 1
     ;;
 esac
+if [[ -L "$out" || -d "$out" ]]; then
+  echo "refusing symlink or directory as output: $out" >&2
+  exit 1
+fi
+mkdir -p "$out_parent"
 # Write to a temp file beside the destination and move it into place only on
 # success, so a generator failure never leaves an empty or partial document.
 tmp="$(mktemp "$out_parent/.usb-inventory.XXXXXX")"
 trap 'rm -f -- "$tmp"' EXIT
 python3 scripts/usb_manifest.py inventory "$kit" > "$tmp"
-mv -f -- "$tmp" "$out"
+mv -fT -- "$tmp" "$out"
 trap - EXIT
 printf 'wrote %s\n' "$out"
