@@ -56,6 +56,9 @@ class PackFixture:
         (self.pack / "model").mkdir(parents=True)
         (self.pack / "run").mkdir()
         (self.pack / "run" / "transcribe.py").write_text("# runner\n", encoding="utf-8")
+        notices = self.pack / "NOTICES"
+        notices.mkdir()
+        (notices / "ATTRIBUTION.txt").write_text("attribution\n", encoding="utf-8")
         self.model_bytes = b"fake-onnx-model"
         (self.pack / "model" / "encoder-model.int8.onnx").write_bytes(self.model_bytes)
         self.wheel_dir = self.pack / "wheels" / "x86_64" / "cp311"
@@ -77,6 +80,15 @@ class PackFixture:
                 "sha256": sha256_bytes(self.wheel_bytes),
             }],
         }
+        # PACK.json mirrors the lock's files/wheels so the shipped runner can
+        # derive the same canonical allowed set as the builder.
+        pack_json = {
+            "schema": "edge-llm-stt-pack/1",
+            "id": "parakeet-tdt-ptbr-30s-int8",
+            "files": self.lock["files"],
+            "wheels": self.lock["wheels"],
+        }
+        (self.pack / "PACK.json").write_text(json.dumps(pack_json, indent=2) + "\n", encoding="utf-8")
         self._write_sums()
 
     @staticmethod
@@ -221,8 +233,8 @@ class TestVerifyPack(unittest.TestCase):
 
     def test_clean_pack_verifies(self):
         with contextlib.redirect_stdout(io.StringIO()):
-            # model + run/transcribe.py + one wheel = 3 recorded files.
-            self.assertEqual(self._verify(), 3)
+            # model + run/transcribe.py + wheel + PACK.json + NOTICES = 5 files.
+            self.assertEqual(self._verify(), 5)
 
     def test_missing_file_detected(self):
         (self.fx.pack / "model" / "encoder-model.int8.onnx").unlink()
@@ -250,6 +262,50 @@ class TestVerifyPack(unittest.TestCase):
             self._verify()
         # An undeclared file is not in SHA256SUMS; verification still passes for
         # listed files, so the runner must reject the unlisted extra explicitly.
+        self.assertIn("extra", str(ctx.exception).lower())
+
+    def test_missing_run_transcribe_row_rejected(self):
+        kept = [ln for ln in (self.fx.pack / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+                if "run/transcribe.py" not in ln]
+        (self.fx.pack / "SHA256SUMS").write_text("\n".join(kept) + "\n", encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx:
+            self._verify()
+        self.assertIn("sha256sums row", str(ctx.exception).lower())
+
+    def test_missing_notices_row_rejected(self):
+        kept = [ln for ln in (self.fx.pack / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+                if "NOTICES/ATTRIBUTION.txt" not in ln]
+        (self.fx.pack / "SHA256SUMS").write_text("\n".join(kept) + "\n", encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx:
+            self._verify()
+        self.assertIn("sha256sums row", str(ctx.exception).lower())
+
+    def test_missing_pack_json_row_rejected(self):
+        kept = [ln for ln in (self.fx.pack / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+                if "PACK.json" not in ln]
+        (self.fx.pack / "SHA256SUMS").write_text("\n".join(kept) + "\n", encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx:
+            self._verify()
+        self.assertIn("sha256sums row", str(ctx.exception).lower())
+
+    def test_unknown_listed_path_rejected(self):
+        # A row for a path outside the canonical allowed set fails closed. The
+        # runner rejects it as a missing pack file (absent) before the dedicated
+        # unknown-path check; either way it must not pass.
+        with (self.fx.pack / "SHA256SUMS").open("a", encoding="utf-8") as fh:
+            fh.write(f"{sha256_bytes(b'ghost')}  model/ghost.bin\n")
+        with self.assertRaises(SystemExit):
+            self._verify()
+
+    def test_extra_file_with_forged_row_rejected(self):
+        # Adding an extra file AND its digest to SHA256SUMS must still fail:
+        # the allowed set comes from PACK.json + fixed outputs, not the manifest.
+        stray = self.fx.pack / "model" / "stray.bin"
+        stray.write_bytes(b"stray")
+        with (self.fx.pack / "SHA256SUMS").open("a", encoding="utf-8") as fh:
+            fh.write(f"{sha256_bytes(b'stray')}  model/stray.bin\n")
+        with self.assertRaises(SystemExit) as ctx:
+            self._verify()
         self.assertIn("extra", str(ctx.exception).lower())
 
 
@@ -336,6 +392,138 @@ class TestBuildVerifyOnly(unittest.TestCase):
         with self.assertRaises(SystemExit) as ctx:
             self._verify()
         self.assertIn("extra", (self.last_out + str(ctx.exception)).lower())
+
+    def test_missing_run_transcribe_row_rejected(self):
+        # The shipped runner is a fixed output: dropping its row must fail
+        # closed even though the file is intact.
+        kept = [ln for ln in (self.fx.pack / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+                if "run/transcribe.py" not in ln]
+        (self.fx.pack / "SHA256SUMS").write_text("\n".join(kept) + "\n", encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx:
+            self._verify()
+        self.assertIn("sha256sums row", (self.last_out + str(ctx.exception)).lower())
+
+    def test_missing_notices_row_rejected(self):
+        # A NOTICES file is a fixed output: dropping its row must fail closed.
+        kept = [ln for ln in (self.fx.pack / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+                if "NOTICES/ATTRIBUTION.txt" not in ln]
+        (self.fx.pack / "SHA256SUMS").write_text("\n".join(kept) + "\n", encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx:
+            self._verify()
+        self.assertIn("sha256sums row", (self.last_out + str(ctx.exception)).lower())
+
+    def test_missing_pack_json_row_rejected(self):
+        # PACK.json is a fixed output: dropping its row must fail closed.
+        kept = [ln for ln in (self.fx.pack / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+                if "PACK.json" not in ln]
+        (self.fx.pack / "SHA256SUMS").write_text("\n".join(kept) + "\n", encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx:
+            self._verify()
+        self.assertIn("sha256sums row", (self.last_out + str(ctx.exception)).lower())
+
+    def test_unknown_listed_path_rejected(self):
+        # A row for a path that is not in the canonical allowed set fails
+        # closed, even when the file itself is absent.
+        with (self.fx.pack / "SHA256SUMS").open("a", encoding="utf-8") as fh:
+            fh.write(f"{sha256_bytes(b'ghost')}  model/ghost.bin\n")
+        with self.assertRaises(SystemExit) as ctx:
+            self._verify()
+        self.assertIn("unlisted allowed path", (self.last_out + str(ctx.exception)).lower())
+
+
+class TestBuilderRunnerParity(unittest.TestCase):
+    """A pack accepted by the builder must be accepted by transcribe.verify_pack
+    and vice-versa: the two verifiers enforce the same canonical set and row
+    requirement."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.fx = PackFixture(self.tmp.name)
+        self.lock = self.fx.lock
+        self._saved = (transcribe_mod.PACK, transcribe_mod.WHEELS, transcribe_mod.MODEL_DIR)
+        transcribe_mod.PACK = self.fx.pack
+        transcribe_mod.WHEELS = self.fx.pack / "wheels"
+        transcribe_mod.MODEL_DIR = self.fx.pack / "model"
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        (transcribe_mod.PACK, transcribe_mod.WHEELS, transcribe_mod.MODEL_DIR) = self._saved
+
+    def _builder_ok(self):
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                build_mod.verify_pack(self.fx.pack, self.lock)
+            return True
+        except SystemExit:
+            return False
+
+    def _runner_ok(self):
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                transcribe_mod.verify_pack()
+            return True
+        except SystemExit:
+            return False
+
+    def _assert_parity(self):
+        self.assertEqual(self._builder_ok(), self._runner_ok())
+
+    def test_clean_pack_parity(self):
+        self.assertTrue(self._builder_ok())
+        self.assertTrue(self._runner_ok())
+
+    def test_missing_run_row_parity(self):
+        kept = [ln for ln in (self.fx.pack / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+                if "run/transcribe.py" not in ln]
+        (self.fx.pack / "SHA256SUMS").write_text("\n".join(kept) + "\n", encoding="utf-8")
+        self._assert_parity()
+        self.assertFalse(self._builder_ok())
+
+    def test_missing_notices_row_parity(self):
+        kept = [ln for ln in (self.fx.pack / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+                if "NOTICES/ATTRIBUTION.txt" not in ln]
+        (self.fx.pack / "SHA256SUMS").write_text("\n".join(kept) + "\n", encoding="utf-8")
+        self._assert_parity()
+        self.assertFalse(self._builder_ok())
+
+    def test_missing_pack_json_row_parity(self):
+        kept = [ln for ln in (self.fx.pack / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+                if "PACK.json" not in ln]
+        (self.fx.pack / "SHA256SUMS").write_text("\n".join(kept) + "\n", encoding="utf-8")
+        self._assert_parity()
+        self.assertFalse(self._builder_ok())
+
+    def test_unknown_listed_path_parity(self):
+        with (self.fx.pack / "SHA256SUMS").open("a", encoding="utf-8") as fh:
+            fh.write(f"{sha256_bytes(b'ghost')}  model/ghost.bin\n")
+        self._assert_parity()
+        self.assertFalse(self._builder_ok())
+
+    def test_extra_file_with_forged_row_parity(self):
+        stray = self.fx.pack / "model" / "stray.bin"
+        stray.write_bytes(b"stray")
+        with (self.fx.pack / "SHA256SUMS").open("a", encoding="utf-8") as fh:
+            fh.write(f"{sha256_bytes(b'stray')}  model/stray.bin\n")
+        self._assert_parity()
+        self.assertFalse(self._builder_ok())
+
+    def test_missing_model_row_parity(self):
+        kept = [ln for ln in (self.fx.pack / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+                if "model/encoder-model.int8.onnx" not in ln]
+        (self.fx.pack / "SHA256SUMS").write_text("\n".join(kept) + "\n", encoding="utf-8")
+        self._assert_parity()
+        self.assertFalse(self._builder_ok())
+
+    def test_changed_model_bytes_with_updated_sums_parity(self):
+        # Recompute SHA256SUMS after tampering: the pinned lock digest must
+        # reject the change in BOTH verifiers, so they stay in agreement.
+        target = self.fx.pack / "model" / "encoder-model.int8.onnx"
+        target.write_bytes(b"tampered-model-bytes")
+        self.fx._write_sums()
+        self._assert_parity()
+        self.assertFalse(self._builder_ok())
+        self.assertFalse(self._runner_ok())
 
 
 class TestUnsafeWheel(unittest.TestCase):

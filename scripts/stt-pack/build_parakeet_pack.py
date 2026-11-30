@@ -39,8 +39,28 @@ FIXED_OUTPUT_FILES = ("PACK.json", "SHA256SUMS", "run/transcribe.py")
 FIXED_OUTPUT_PREFIXES = ("NOTICES/",)
 
 
-def is_fixed_output(rel):
-    return rel in FIXED_OUTPUT_FILES or any(rel.startswith(p) for p in FIXED_OUTPUT_PREFIXES)
+def locked_paths(lock):
+    """The canonical locked inventory: model files plus every published wheel copy."""
+    paths = set()
+    for entry in lock["files"]:
+        paths.add(f"model/{entry['name']}")
+    for wheel in lock["wheels"]:
+        for arch, py in wheel_target_dir(None, wheel):
+            paths.add(f"wheels/{arch}/{py}/{wheel['filename']}")
+    return paths
+
+
+def canonical_allowed(lock):
+    """The full allowed path set: locked inventory plus fixed builder outputs.
+
+    SHA256SUMS is included so it is never flagged EXTRA, but it is the one
+    allowed file that needs no checksum row of its own.
+    """
+    return locked_paths(lock) | set(FIXED_OUTPUT_FILES)
+
+
+def is_allowed(rel, lock):
+    return rel in canonical_allowed(lock) or any(rel.startswith(p) for p in FIXED_OUTPUT_PREFIXES)
 
 
 def fail(message):
@@ -352,15 +372,35 @@ def verify_pack(pack, lock):
     #    builder output. The allowed set is derived from the lock and the
     #    builder's fixed files, never from SHA256SUMS, so adding an extra
     #    file's digest to the manifest cannot make it pass.
-    allowed = set(expected) | set(FIXED_OUTPUT_FILES)
     for path in sorted(pack.rglob("*")):
         if not path.is_file():
             continue
         rel = path.relative_to(pack).as_posix()
-        if rel in allowed or any(rel.startswith(p) for p in FIXED_OUTPUT_PREFIXES):
+        if is_allowed(rel, lock):
             continue
         print(f"EXTRA {rel}")
         problems += 1
+
+    # 5) SHA256SUMS may list only canonical allowed paths. A row for a path
+    #    that is neither locked inventory nor a fixed builder output fails
+    #    closed, even if the file itself is absent.
+    for rel in recorded:
+        if not is_allowed(rel, lock):
+            print(f"UNLISTED ALLOWED PATH {rel}")
+            problems += 1
+
+    # 6) Every present allowed file except SHA256SUMS itself must carry a row.
+    #    Dropping the row for a fixed output (PACK.json, run/transcribe.py, a
+    #    NOTICES file) must fail closed, exactly like a missing locked row.
+    for path in sorted(pack.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(pack).as_posix()
+        if rel == "SHA256SUMS" or not is_allowed(rel, lock):
+            continue
+        if rel not in recorded:
+            print(f"MISSING SHA256SUMS ROW {rel}")
+            problems += 1
 
     if problems:
         fail(f"{problems} problem(s) verifying {pack}")

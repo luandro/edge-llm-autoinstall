@@ -11,6 +11,7 @@ impossible because huggingface_hub is not shipped and offline mode is forced.
 """
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -23,6 +24,13 @@ MODEL_DIR = PACK / "model"
 WHEELS = PACK / "wheels"
 # Keywords that a correct PT-BR transcript of the synthetic sample should contain.
 PT_KEYWORDS = ("reunião", "sexta", "nove")
+# Fixed builder outputs that ship inside the pack besides the locked model/wheel
+# inventory. Mirrors build_parakeet_pack.FIXED_OUTPUT_FILES/PREFIXES so the
+# shipped verifier and the builder's --verify-only agree exactly.
+FIXED_OUTPUT_FILES = ("PACK.json", "SHA256SUMS", "run/transcribe.py")
+FIXED_OUTPUT_PREFIXES = ("NOTICES/",)
+WHEEL_ARCHES = ("x86_64", "aarch64")
+WHEEL_PYTHONS = ("cp311", "cp312", "cp313")
 
 
 def fail(message):
@@ -37,7 +45,55 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+def git_blob_sha1(path):
+    # A non-LFS Hugging Face file is a git blob: sha1("blob <size>\\0" + bytes).
+    h = hashlib.sha1()
+    h.update(f"blob {path.stat().st_size}\0".encode())
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(4 * 1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def wheel_target_dir(wheel):
+    arch = wheel["arch"] if wheel["arch"] != "any" else None
+    py = wheel["python"] if wheel["python"] != "py3" else None
+    arches = [arch] if arch else list(WHEEL_ARCHES)
+    pythons = [py] if py else list(WHEEL_PYTHONS)
+    return [(a, p) for a in arches for p in pythons]
+
+
+def load_pack_json():
+    path = PACK / "PACK.json"
+    if not path.is_file():
+        fail(f"missing {path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        fail(f"cannot parse {path}: {exc}")
+    if data.get("schema") != "edge-llm-stt-pack/1":
+        fail(f"unexpected PACK.json schema {data.get('schema')!r}")
+    return data
+
+
+def locked_paths(pack_json):
+    """Canonical locked inventory: model files plus every published wheel copy."""
+    paths = set()
+    for entry in pack_json.get("files", []):
+        paths.add(f"model/{entry['name']}")
+    for wheel in pack_json.get("wheels", []):
+        for arch, py in wheel_target_dir(wheel):
+            paths.add(f"wheels/{arch}/{py}/{wheel['filename']}")
+    return paths
+
+
+def is_allowed(rel, allowed):
+    return rel in allowed or any(rel.startswith(p) for p in FIXED_OUTPUT_PREFIXES)
+
+
 def verify_pack():
+    pack_json = load_pack_json()
+    allowed = locked_paths(pack_json) | set(FIXED_OUTPUT_FILES)
     sums = PACK / "SHA256SUMS"
     if not sums.is_file():
         fail(f"missing {sums}")
@@ -51,6 +107,9 @@ def verify_pack():
         if rel in recorded:
             fail(f"duplicate SHA256SUMS entry {rel}")
         recorded[rel] = digest
+
+    # 1) Every file listed in SHA256SUMS must exist, stay inside the pack, and
+    #    match its digest.
     for rel, digest in recorded.items():
         path = PACK / rel
         # Refuse to read through a symlink that leaves the pack.
@@ -61,17 +120,60 @@ def verify_pack():
             fail(f"pack file escapes the pack: {rel}")
         if sha256_file(path) != digest:
             fail(f"checksum mismatch: {rel}")
-    # Reject any file on disk that the manifest does not record. SHA256SUMS
-    # itself is the only expected unlisted file: wheels are unzipped into a
-    # TemporaryDirectory outside the pack, so no .site dir is ever created here.
+
+    # 2) The complete locked inventory must be present with its pinned size and
+    #    digest, independent of SHA256SUMS: LFS files use sha256, non-LFS files
+    #    use the git-blob sha1, and every published wheel copy uses its sha256.
+    #    This mirrors the builder so a pack that passes one passes the other.
+    expected = {}
+    for entry in pack_json.get("files", []):
+        rel = f"model/{entry['name']}"
+        if entry.get("lfs"):
+            expected[rel] = (entry["bytes"], "sha256", entry["sha256"])
+        else:
+            expected[rel] = (entry["bytes"], "gitblob", entry["git_blob_sha1"])
+    for wheel in pack_json.get("wheels", []):
+        for arch, py in wheel_target_dir(wheel):
+            rel = f"wheels/{arch}/{py}/{wheel['filename']}"
+            expected[rel] = (wheel["bytes"], "sha256", wheel["sha256"])
+    for rel, (size, kind, digest) in expected.items():
+        path = PACK / rel
+        if not path.is_file():
+            fail(f"missing pack file: {rel}")
+        if path.stat().st_size != size:
+            fail(f"size mismatch: {rel}")
+        actual = sha256_file(path) if kind == "sha256" else git_blob_sha1(path)
+        if actual != digest:
+            fail(f"checksum mismatch: {rel}")
+
+    # 3) Reject any file on disk that is neither locked inventory nor a fixed
+    #    builder output. The allowed set is derived from PACK.json and the fixed
+    #    files, never from SHA256SUMS, so an extra file cannot be smuggled in by
+    #    adding its digest to the manifest.
     for path in sorted(PACK.rglob("*")):
         if not path.is_file():
             continue
         rel = path.relative_to(PACK).as_posix()
-        if rel == "SHA256SUMS":
+        if is_allowed(rel, allowed):
+            continue
+        fail(f"extra file not allowed: {rel}")
+
+    # 4) SHA256SUMS may list only canonical allowed paths.
+    for rel in recorded:
+        if not is_allowed(rel, allowed):
+            fail(f"unlisted allowed path: {rel}")
+
+    # 5) Every present allowed file except SHA256SUMS itself must carry a row.
+    #    Dropping the row for a fixed output (PACK.json, run/transcribe.py, a
+    #    NOTICES file) fails closed, mirroring the builder exactly.
+    for path in sorted(PACK.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(PACK).as_posix()
+        if rel == "SHA256SUMS" or not is_allowed(rel, allowed):
             continue
         if rel not in recorded:
-            fail(f"extra file not in SHA256SUMS: {rel}")
+            fail(f"missing SHA256SUMS row: {rel}")
     return len(recorded)
 
 
