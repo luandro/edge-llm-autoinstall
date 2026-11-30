@@ -1,6 +1,6 @@
 # USB artifact inventory
 
-Generated: 2026-11-29
+Generated: 2026-11-30
 
 - Kit revision (`.portable-complete`): `a0bfbb6eaf4265dc98ada9275d8bd9f527eebc25`
 - Manifest schema: `edge-llm-artifacts/1`

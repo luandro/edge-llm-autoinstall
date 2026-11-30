@@ -1459,12 +1459,13 @@ class TestInventoryFixture(unittest.TestCase):
         art = self.data["artifacts"][0]
         bundle = self.kit / art["kit_path"].replace("{arch}", "aarch64")
         model = bundle.parent / art["filename"]
-        row = next(line for line in out.splitlines()
-                   if line.startswith(f"| {art['id']} |") and "aarch64" not in line)
+        aarch64_section = out.split("## x86_64")[0]
+        row = next(line for line in aarch64_section.splitlines()
+                   if line.startswith(f"| {art['id']} |"))
         self.assertIn(f"| {art['sha256']} | {model.stat().st_size} |", row)
         self.assertIn("| OK |", row)
         self.assertIn("`0123456789abcdef0123456789abcdef01234567`", out)
-        self.assertIn("LFM3 base + Hermes LoRA are present", out)
+        self.assertIn("declared artifacts are verified (OK)", out)
 
     def test_missing_bundle_is_reported_clearly(self):
         art = self.data["artifacts"][0]
