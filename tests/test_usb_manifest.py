@@ -1503,6 +1503,68 @@ class TestInventoryFixture(unittest.TestCase):
         self.assertIn("path escape", err)
         self.assertNotIn("outside-tree", err)
 
+    def test_carriage_return_in_cell_does_not_split_the_row(self):
+        # A license id may carry a bare '\r' (validate only requires a
+        # non-empty string). It must be replaced like '\n' so the row stays
+        # on one line; the pipe and backslash escaping is unchanged.
+        for art in self.data["artifacts"]:
+            art["license"]["id"] = "mit\rBROKEN"
+        self.manifest = write_manifest(self.tmp.name, self.data)
+        code, out, err = self._inventory()
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("\r", out)
+        for line in out.splitlines():
+            if line.startswith("| ") and "mit" in line:
+                # A well-formed row has a fixed cell count and no stray CR.
+                self.assertEqual(line.count("|"), 11, line)
+        # Pipe and backslash escaping is preserved.
+        for art in self.data["artifacts"]:
+            art["license"]["id"] = "a|b\\c"
+        self.manifest = write_manifest(self.tmp.name, self.data)
+        code, out, err = self._inventory()
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("a\\|b\\\\c", out)
+
+    def test_oversized_marker_is_rejected_not_truncated(self):
+        # 40 hex chars + 216 spaces + 'invalid' is 263 bytes: the first 256
+        # bytes strip() to a valid revision, so reading only KIT_MARKER_MAX
+        # would pass. The oversized marker must fail closed.
+        marker = self.kit / ".portable-complete"
+        marker.write_text("0" * 40 + " " * 216 + "invalid", encoding="utf-8")
+        code, out, err = self._inventory()
+        self.assertEqual(code, 2, out + err)
+        self.assertEqual(out, "")
+        self.assertIn("exceeds", err)
+
+    def test_omitted_fallback_behaves_like_null(self):
+        # validate_manifest reads fallback with .get(); an omitted key must
+        # not raise KeyError in the inventory row builder.
+        for art in self.data["artifacts"]:
+            art.pop("fallback", None)
+        self.manifest = write_manifest(self.tmp.name, self.data)
+        code, out, err = self._inventory()
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("| OK |", out)
+
+    def test_marker_replacement_between_snapshots_is_caught(self):
+        # The first snapshot must precede the marker read: a marker swapped
+        # after the snapshot but before the final comparison changes the tree
+        # and must fail closed rather than report the old revision.
+        real_revision = usb_manifest._kit_revision
+        marker = self.kit / ".portable-complete"
+
+        def swapping_revision(kit):
+            rev = real_revision(kit)
+            marker.write_text("fffffff\n", encoding="utf-8")
+            return rev
+
+        with unittest.mock.patch.object(usb_manifest, "_kit_revision",
+                                        swapping_revision):
+            code, out, err = self._inventory()
+        self.assertEqual(code, 2, out + err)
+        self.assertEqual(out, "")
+        self.assertIn("kit tree changed during inventory", err)
+
 
 class TestCliHelp(unittest.TestCase):
     def test_full_hash_help_names_the_sha256sums_check(self):

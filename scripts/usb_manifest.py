@@ -848,7 +848,9 @@ def _md_cell(value):
     cell is escaped here instead of trusted.
     """
     text = _printable(value)
-    return text.replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ")
+    # Both CR and LF would split the table row; a bare '\r' (as in
+    # license.id="mit\rBROKEN") is otherwise left in the cell.
+    return text.replace("\\", "\\\\").replace("|", "\\|").replace("\r", " ").replace("\n", " ")
 
 
 def _md(value):
@@ -911,9 +913,13 @@ def _kit_revision(kit):
         _fail(f"kit marker {KIT_MARKER} is not a regular file")
     try:
         with open(marker, "rb") as handle:
-            raw = handle.read(KIT_MARKER_MAX)
+            # Read one byte past the limit so an oversized marker is detected
+            # instead of being silently truncated to a valid revision prefix.
+            raw = handle.read(KIT_MARKER_MAX + 1)
     except OSError as exc:
         _fail(f"cannot read kit marker {KIT_MARKER}: {exc}")
+    if len(raw) > KIT_MARKER_MAX:
+        _fail(f"kit marker {KIT_MARKER} exceeds {KIT_MARKER_MAX} bytes")
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -1002,7 +1008,7 @@ def _inventory_row(kit, art, arch):
         status = "OK"
 
     deps = art["dependencies"]
-    fallback = art["fallback"]
+    fallback = art.get("fallback")
     relation = []
     if deps:
         relation.append("deps=" + ",".join(deps))
@@ -1049,10 +1055,12 @@ def cmd_inventory(args):
         _fail(f"cannot resolve kit path {kit}: {exc}")
     if not kit.is_dir():
         _fail(f"kit is not a directory: {kit}")
+    # Take the first snapshot before reading the marker so a replacement
+    # between the two is caught by the final comparison instead of appearing
+    # in both snapshots.
+    before = _snapshot(kit)
     revision = _kit_revision(kit)
     generated = _generation_date(args.date)
-
-    before = _snapshot(kit)
     # Any location the manifest names, for both architectures, is checked for
     # an escape before a single row is built: an undeclared architecture's
     # bundle directory is not tabulated, but a symlink leaving the kit there
