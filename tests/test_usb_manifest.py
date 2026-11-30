@@ -1973,6 +1973,79 @@ class TestCandidates(unittest.TestCase):
                 self.assertTrue((REPO / ref).exists(),
                                 f"{cand['id']}: missing evidence path {ref!r}")
 
+    def test_evidence_url_without_host_rejected(self):
+        # "https://" has no host: there is nothing to resolve, so it is not an
+        # evidence reference. It used to be accepted verbatim.
+        for ref in ("https://", "http://"):
+            with self.subTest(ref=ref):
+                self._reject(
+                    lambda d, r=ref: d["candidates"][0]["evidence"][0].__setitem__("ref", r),
+                    "host")
+
+    def test_license_id_with_control_char_rejected(self):
+        # plan prints the candidate license id in a trailing row; a newline in
+        # it forged an extra output line. Control characters are rejected now.
+        self._reject(
+            lambda d: self._cand(d)["license"].__setitem__("id", "mit\n  forged candidate"),
+            "control characters")
+
+    def test_promotion_with_stale_complements_rejected_then_updated_validates(self):
+        # Promoting the calneymgp candidate into artifacts leaves the 30s
+        # candidate's `complements` naming an id that is no longer a candidate.
+        # Validation must reject that stale reference; retargeting it to a
+        # remaining candidate must validate. Validation itself is not weakened.
+        promoted_id = "parakeet-tdt-ptbr-tagarela-int8-calneymgp"
+
+        def promoted_data():
+            data = json.loads(json.dumps(self.data))
+            cal = next(c for c in data["candidates"] if c["id"] == promoted_id)
+            data["candidates"] = [c for c in data["candidates"] if c["id"] != promoted_id]
+            data["artifacts"].append({
+                "id": promoted_id,
+                "repo": cal["repo"],
+                "filename": "nemo128.onnx",
+                "revision": cal["upstream_snapshot"]["revision"],
+                "sha256": "a" * 64,
+                "bytes": 933479028,
+                "architectures": ["aarch64", "x86_64"],
+                "profiles": ["calneymgp"],
+                "kit_path": "portable/{arch}/stt/nemo128.onnx/nemo128.onnx",
+                "bundle_files": ["nemo128.onnx"],
+                "pack": "optional",
+                "status": "locked",
+                "fallback": None,
+                "license": {"id": "cc-by-4.0", "review": "pending"},
+                "evidence": [{"kind": "upstream-metadata",
+                              "ref": "docs/PT_BR_RESEARCH_CANDIDATES.md"}],
+                "dependencies": [],
+                "standalone_load": True,
+            })
+            data["profiles"].append("calneymgp")
+            return data
+
+        # Stale: the 30s candidate still complements the promoted id.
+        stale = promoted_data()
+        path = write_manifest(self.tmp.name, stale)
+        code, out, err = run_cli("validate", "--manifest", str(path))
+        self.assertNotEqual(code, 0, out + err)
+        self.assertEqual(out, "")
+        self.assertIn("complements", err.lower())
+        self.assertIn("not a known candidate", err.lower())
+        # The same stale manifest also fails v2-rows closed (no fallback).
+        code, out, err = run_cli("v2-rows", "--manifest", str(path))
+        self.assertNotEqual(code, 0, out + err)
+        self.assertEqual(out, "")
+
+        # Updated: retarget the 30s candidate's complements at a remaining one.
+        updated = promoted_data()
+        thirty = next(c for c in updated["candidates"]
+                      if c["id"] == "parakeet-tdt-ptbr-30s-int8")
+        thirty["complements"] = "whisper-small-q5"
+        path = write_manifest(self.tmp.name, updated)
+        code, out, err = run_cli("validate", "--manifest", str(path))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("OK ", out)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -92,6 +92,13 @@ Gemma 3 1B.
 3. Revisar a licença (`review: verified`) e a atribuição.
 4. Aprovar o fetch dos pesos e mover a entrada de `candidates` para
    `artifacts`, com `kit_path`, `bundle_files`, `pack` e trava preenchidos.
+5. **Antes de validar**, atualizar as referências `complements` que apontam
+   para o id promovido: remova-as ou redirecione-as para outro candidato que
+   continue em `candidates`. Um `complements` que ainda nomeie o id promovido
+   é rejeitado pela validação (o id deixou de pertencer a `candidates`), o que
+   também bloqueia `v2-rows` e seus consumidores. Só depois de atualizar os
+   `complements` rode `validate`; os campos obrigatórios do artefato, as travas
+   e as verificações de licença continuam valendo.
 
 ## Âncoras de evidência
 

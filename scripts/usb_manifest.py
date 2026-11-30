@@ -43,6 +43,7 @@ import pathlib
 import re
 import stat
 import sys
+import urllib.parse
 
 SCHEMA = "edge-llm-artifacts/1"
 PACKS = ("core", "optional", "research")
@@ -210,6 +211,14 @@ def _check_candidate_evidence_ref(value, where):
     if value.startswith("http://") or value.startswith("https://"):
         if any(ch.isspace() for ch in value):
             _fail(f"{where}: whitespace is not allowed in an evidence URL: {value!r}")
+        # A URL with no host ("https://") is not an evidence reference: there is
+        # nothing to resolve. Parse it and require a non-empty valid host.
+        try:
+            host = urllib.parse.urlparse(value).hostname
+        except ValueError:
+            _fail(f"{where}: invalid evidence URL: {value!r}")
+        if not host:
+            _fail(f"{where}: evidence URL must have a non-empty host: {value!r}")
         return value
     return _check_relpath(value, where)
 
@@ -274,6 +283,10 @@ def validate_candidates(data, artifacts):
         _require(isinstance(license_, dict), f"{where}.license: must be an object")
         _require(isinstance(license_.get("id"), str) and license_["id"],
                  f"{where}.license.id: must be a non-empty string")
+        # plan prints the license id in a trailing row; a newline in it would
+        # forge an extra output line. Reject control characters up front.
+        _check_no_control(license_["id"], f"{where}.license.id")
+        _check_encodable(license_["id"], f"{where}.license.id")
         _require(license_.get("review") in ("verified", "pending"),
                  f"{where}.license.review: must be 'verified' or 'pending'")
         _require(isinstance(license_.get("attribution_required"), bool),
