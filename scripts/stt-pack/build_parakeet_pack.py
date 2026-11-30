@@ -59,6 +59,59 @@ def canonical_allowed(lock):
     return locked_paths(lock) | set(FIXED_OUTPUT_FILES)
 
 
+def _norm_files(entries):
+    """Normalize model entries to a name-keyed map of pinned size/digest."""
+    out = {}
+    for e in entries:
+        out[e["name"]] = (e["bytes"], bool(e.get("lfs")), e.get("sha256"), e.get("git_blob_sha1"))
+    return out
+
+
+def _norm_wheels(wheels):
+    """Normalize wheel entries to a filename-keyed map of pinned target/digest."""
+    out = {}
+    for w in wheels:
+        out[w["filename"]] = (w["arch"], w["python"], w["bytes"], w["sha256"])
+    return out
+
+
+def pack_json_problems(pack, lock):
+    """Assert the pack's PACK.json exactly matches the lock's canonical inventory.
+
+    The shipped runner derives its allowed set and pinned digests from PACK.json,
+    while the builder derives them from the external lock. A stale or tampered
+    PACK.json that omits or changes any locked path would let the builder accept
+    a pack the runner rejects (the omitted model becomes EXTRA). Compare the two
+    inventories and pinned digests here so a divergent PACK.json fails closed.
+    """
+    path = pack / "PACK.json"
+    if not path.is_file():
+        return [f"pack.json missing: {path}"]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        return [f"pack.json cannot parse {path}: {exc}"]
+    problems = []
+    if data.get("schema") != "edge-llm-stt-pack/1":
+        problems.append(f"pack.json schema {data.get('schema')!r} != lock schema")
+    # Identity fields, compared only when the lock carries them (the test
+    # fixture lock is minimal and omits them).
+    for key in ("id", "repo", "revision", "model_type", "quantization"):
+        if key in lock and data.get(key) != lock[key]:
+            problems.append(f"pack.json {key} {data.get(key)!r} != lock {lock[key]!r}")
+    lock_files = _norm_files(lock["files"])
+    pack_files = _norm_files(data.get("files", []))
+    for name in sorted(set(lock_files) | set(pack_files)):
+        if lock_files.get(name) != pack_files.get(name):
+            problems.append(f"pack.json model {name} != lock")
+    lock_wheels = _norm_wheels(lock["wheels"])
+    pack_wheels = _norm_wheels(data.get("wheels", []))
+    for fn in sorted(set(lock_wheels) | set(pack_wheels)):
+        if lock_wheels.get(fn) != pack_wheels.get(fn):
+            problems.append(f"pack.json wheel {fn} != lock")
+    return problems
+
+
 def is_allowed(rel, lock):
     return rel in canonical_allowed(lock) or any(rel.startswith(p) for p in FIXED_OUTPUT_PREFIXES)
 
@@ -290,6 +343,12 @@ def build(args):
     }
     safe_publish_text(pack / "PACK.json", json.dumps(pack_json, indent=2) + "\n")
 
+    # The published PACK.json must match the lock exactly: the shipped runner
+    # trusts PACK.json, so a divergence here would ship a pack the runner
+    # rejects. Fail closed before writing SHA256SUMS.
+    for problem in pack_json_problems(pack, lock):
+        fail(f"PACK.json does not match lock: {problem}")
+
     # SHA256SUMS covers every published file (model, wheels, run, notices).
     lines = []
     for path in sorted(pack.rglob("*")):
@@ -316,6 +375,15 @@ def verify_pack(pack, lock):
             fail(f"duplicate SHA256SUMS entry {rel}")
         recorded[rel] = digest
     problems = 0
+
+    # 0) PACK.json must exactly match the external lock's canonical inventory and
+    #    pinned digests. The shipped runner derives its allowed set from
+    #    PACK.json, so a stale/tampered PACK.json that omits or changes a locked
+    #    path would let the builder accept a pack the runner rejects. Fail closed
+    #    on any divergence before checking the files themselves.
+    for problem in pack_json_problems(pack, lock):
+        print(f"PACK.JSON MISMATCH {problem}")
+        problems += 1
 
     # 1) Every file listed in SHA256SUMS must exist and match its digest.
     for rel, digest in recorded.items():

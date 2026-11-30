@@ -430,6 +430,18 @@ class TestBuildVerifyOnly(unittest.TestCase):
             self._verify()
         self.assertIn("unlisted allowed path", (self.last_out + str(ctx.exception)).lower())
 
+    def test_divergent_pack_json_omitting_model_rejected(self):
+        # Review blocker: a stale PACK.json that omits a locked model still on
+        # disk must fail closed. Refresh SHA256SUMS so the only divergence is
+        # the omitted model; the builder must reject PACK.json != lock.
+        pack_json = json.loads((self.fx.pack / "PACK.json").read_text(encoding="utf-8"))
+        pack_json["files"] = []
+        (self.fx.pack / "PACK.json").write_text(json.dumps(pack_json, indent=2) + "\n", encoding="utf-8")
+        self.fx._write_sums()
+        with self.assertRaises(SystemExit) as ctx:
+            self._verify()
+        self.assertIn("pack.json", (self.last_out + str(ctx.exception)).lower())
+
 
 class TestBuilderRunnerParity(unittest.TestCase):
     """A pack accepted by the builder must be accepted by transcribe.verify_pack
@@ -520,6 +532,19 @@ class TestBuilderRunnerParity(unittest.TestCase):
         # reject the change in BOTH verifiers, so they stay in agreement.
         target = self.fx.pack / "model" / "encoder-model.int8.onnx"
         target.write_bytes(b"tampered-model-bytes")
+        self.fx._write_sums()
+        self._assert_parity()
+        self.assertFalse(self._builder_ok())
+        self.assertFalse(self._runner_ok())
+
+    def test_divergent_pack_json_omitting_model_parity(self):
+        # Review blocker: a stale PACK.json that omits a locked model still
+        # present on disk. The builder must reject it (PACK.json != lock) and
+        # the runner must agree (the omitted model becomes EXTRA). Refresh
+        # SHA256SUMS so the ONLY divergence is the omitted model.
+        pack_json = json.loads((self.fx.pack / "PACK.json").read_text(encoding="utf-8"))
+        pack_json["files"] = []
+        (self.fx.pack / "PACK.json").write_text(json.dumps(pack_json, indent=2) + "\n", encoding="utf-8")
         self.fx._write_sums()
         self._assert_parity()
         self.assertFalse(self._builder_ok())
