@@ -21,9 +21,10 @@ fails every command (fail-closed). Each candidate records `id`, `repo`, `role`
 `proposed_pack`, `license {id, review, attribution_required}`, `files` (bare
 filenames, `[]` when unresolved), `revision`/`sha256`/`bytes` (present and
 null), `evidence [{kind, ref}]`, `fallback_artifact` (an existing artifact id),
-`complements` (another candidate id), an optional `upstream_snapshot
-{revision, observed, lastModified, used_storage_bytes}`, and an optional
-`model_type` (e.g. `nemo-conformer-tdt`). Kit/pack keys (`kit_path`,
+`complements` (another candidate id), an optional `base_repo` (the upstream
+project this entry was derived from, a repo path), an optional
+`upstream_snapshot {revision, observed, lastModified, used_storage_bytes}`, and
+an optional `model_type` (e.g. `nemo-conformer-tdt`). Kit/pack keys (`kit_path`,
 `bundle_files`, `pack`, `profiles`, `standalone_load`, `dependencies`,
 `fallback`) are forbidden on a candidate.
 
@@ -53,26 +54,52 @@ existe na árvore (por exemplo, este documento).
 Cada candidato tem `license.review` `verified` ou `pending` e
 `license.attribution_required` (booleano). Licenças `cc-by-4.0` exigem
 atribuição (`attribution_required: true`) e passam por três mãos no caso do
-Parakeet (NVIDIA → alefiury → calneymgp); a cadeia de atribuição ainda não está
-verificada. As licenças `unknown` (alefiury 30s, opus-mt-ROMANCE-en) e as
-`pending` precisam de assinatura antes de qualquer promoção.
+Parakeet (NVIDIA → alexandreacff → alefiury, e alefiury → calneymgp no
+comparador); a cadeia de atribuição ainda não está verificada. A licença
+`unknown` (opus-mt-ROMANCE-en) e as `pending` precisam de assinatura antes de
+qualquer promoção.
 
-## Por que calneymgp complementa alefiury
+## Parakeet 30s INT8 — primeira escolha para avaliação
 
-O candidato `parakeet-tdt-ptbr-tagarela-int8-calneymgp` **complementa** (não
-substitui) `parakeet-tdt-ptbr-30s-int8`:
+O candidato `parakeet-tdt-ptbr-30s-int8` (repo
+`alefiury/parakeet-tdt-v3-ptBR-30s-onnx`, derivado de
+`alexandreacff/parakeet-tdt-v3-ptBR-30s`) é a **primeira escolha** para
+avaliação de STT PT-BR. Diferente do calneymgp, os arquivos INT8 são de
+primeira parte, no mesmo repositório do autor (`alefiury`):
 
-- É um fine-tune diferente (TAGARELA, não 30s).
-- A quantização INT8 foi feita por um terceiro (calneymgp), não pelo autor.
-- É maior: ~0,93 GB contra ~0,67 GB.
-- O WER no card é só do baseline FP32; nenhum WER INT8 foi medido
-  (`publisher-claim` com escopo "FP32-baseline WER only; no INT8 WER
-  measured").
+- Seis arquivos, subtotal ~673 MB (`config.json`, `encoder-model.int8.onnx`
+  654.315.598 B, `decoder_joint-model.int8.onnx` 18.309.430 B,
+  `nemo128.onnx` 139.764 B, `vocab.txt` 93.939 B, `README.md` 10.397 B).
+  Os exports FP32 (`encoder-model.onnx`, `encoder-model.onnx.data`,
+  `decoder_joint-model.onnx`) ficam de fora.
+- WER do publicador (só baseline FP32, `verified:false` no HF): 10,8% geral,
+  7,2% preparado, 12,9% espontâneo. Nenhum WER INT8 independente foi medido
+  (`publisher-claim` com escopo "FP32-baseline WER only; no independent INT8
+  WER").
+- `onnx-asr` tem suporte a Arm, mas o Pi 5 ainda não foi medido.
+- Para áudio >30 s é preciso VAD; o export FP32 tem a ressalva de arquivos de
+  dados externos (external-data).
+- Licença `cc-by-4.0` com atribuição; a cadeia NVIDIA → alexandreacff → alefiury
+  ainda está `pending`.
 - O `upstream_snapshot` registra o SHA observado
-  (`7d84392…`, 2026-11-30, 933.479.028 bytes de armazenamento do repositório,
-  que pode incluir histórico e **nunca** entra nos totais).
+  (`467eab0…`, 2026-11-30, `lastModified` 2026-11-12T15:14:17Z,
+  3.222.548.801 bytes de armazenamento do repositório, que pode incluir
+  histórico e **nunca** entra nos totais).
 
-Ambos devem passar por um A/B `onnx-asr` no laptop antes de qualquer promoção.
+O candidato `parakeet-tdt-ptbr-tagarela-int8-calneymgp` é um comparador de
+terceiros (~934 MB), agora `research-only`: é um fine-tune diferente (TAGARELA,
+não 30s), com quantização INT8 feita por um terceiro (calneymgp), maior, e cujo
+WER no card é só do baseline FP32 (nenhum WER INT8 medido). Ambos devem passar
+por um A/B `onnx-asr` no laptop antes de qualquer promoção.
+
+## Demais candidatos (nota de pesquisa, fora do manifesto)
+
+- `joaorura` sherpa-onnx (~671 MB, sem WER reportado).
+- `sandovs` Q4 (~752 MB, delta pareado +0,4–0,6 pp reportado, não
+  substanciado de forma independente).
+- `dmvieira` FP16.
+- `luizhrocha` GGUF.
+- Lacunas de acesso ao upstream permanecem em aberto.
 
 ## Exclusões (fora do manifesto)
 
@@ -102,6 +129,11 @@ Gemma 3 1B.
 
 ## Âncoras de evidência
 
+- `parakeet-tdt-ptbr-30s-int8` tem dois `upstream-metadata` apontando para
+  <https://huggingface.co/api/models/alefiury/parakeet-tdt-v3-ptBR-30s-onnx> e
+  <https://huggingface.co/api/models/alefiury/parakeet-tdt-v3-ptBR-30s-onnx/tree/main?recursive=true&expand=true>,
+  e um `publisher-claim` para
+  <https://huggingface.co/alefiury/parakeet-tdt-v3-ptBR-30s-onnx/raw/main/README.md>.
 - `upstream-metadata` e `publisher-claim` do calneymgp apontam para
   <https://huggingface.co/calneymgp/parakeet-tdt-0.6b-v3-ptBR-TAGARELA-onnx-int8>.
 - Este documento é a âncora em repositório para as notas de pesquisa.
