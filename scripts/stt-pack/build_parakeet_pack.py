@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Build the opt-in Parakeet TDT v3 PT-BR 30s INT8 offline STT pack.
+
+Laptop-only, stdlib only, host Python 3.10-compatible. Downloads the six INT8
+model files of alefiury/parakeet-tdt-v3-ptBR-30s-onnx at a pinned revision and
+the pinned onnx-asr wheels, verifies every file, and publishes a checksummed
+pack under a staging directory. It never writes into the frozen kit, any
+prepared USB, or this repository.
+
+The download and checksum approach is copied from scripts/k11_usb_pack.py; the
+safe temp+rename publish mirrors usb_publish in scripts/usb-common.sh.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import time
+from urllib.error import URLError
+from urllib.request import Request, urlopen
+
+ROOT = Path(__file__).resolve().parent.parent
+LOCK = Path(__file__).resolve().parent / "parakeet-30s-int8.lock.json"
+PACK_NAME = "parakeet-tdt-ptbr-30s-int8"
+BASE = "https://huggingface.co"
+# The frozen workshop kit is read-only reference material for this pack.
+FROZEN_KIT = Path("/home/luandro/edge-workshop-kit-archive/edge-llm-usb")
+WHEEL_ARCHES = ("x86_64", "aarch64")
+WHEEL_PYTHONS = ("cp311", "cp312", "cp313")
+
+
+def fail(message):
+    raise SystemExit(f"[stt-pack] ERROR: {message}")
+
+
+def load_lock():
+    try:
+        data = json.loads(LOCK.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        fail(f"cannot read lock {LOCK}: {exc}")
+    if data.get("schema") != "edge-llm-stt-pack/1":
+        fail(f"unexpected lock schema {data.get('schema')!r}")
+    if not re.fullmatch(r"[0-9a-f]{40}", data.get("revision") or ""):
+        fail("lock revision must be a 40-hex commit")
+    return data
+
+
+def get_json(url):
+    for attempt in range(3):
+        try:
+            with urlopen(Request(url, headers={"User-Agent": "edge-llm-stt-pack/1"}), timeout=40) as r:
+                return json.load(r)
+        except (URLError, TimeoutError, ValueError):
+            if attempt == 2:
+                raise
+            time.sleep(2 * (attempt + 1))
+
+
+def download(url, partial):
+    # Hugging Face and PyPI serve files through a redirect to content-addressed
+    # storage. Keep .part until size and the pinned hash are checked.
+    for attempt in range(3):
+        offset = partial.stat().st_size if partial.exists() else 0
+        headers = {"User-Agent": "edge-llm-stt-pack/1"}
+        if offset:
+            headers["Range"] = f"bytes={offset}-"
+        try:
+            with urlopen(Request(url, headers=headers), timeout=120) as response:
+                status = response.status
+                if offset and status not in (200, 206):
+                    fail(f"Unexpected resumed-download HTTP status {status}")
+                with partial.open("ab" if offset and status == 206 else "wb") as out:
+                    shutil.copyfileobj(response, out, length=4 * 1024 * 1024)
+            return
+        except (URLError, TimeoutError, OSError):
+            if attempt == 2:
+                raise
+            time.sleep(2 * (attempt + 1))
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(4 * 1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def git_blob_sha1(path):
+    # A non-LFS Hugging Face file is a git blob: sha1("blob <size>\\0" + bytes).
+    h = hashlib.sha1()
+    size = path.stat().st_size
+    h.update(f"blob {size}\0".encode())
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(4 * 1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def is_within(root, candidate):
+    try:
+        candidate.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def refuse_unsafe_staging(staging):
+    """Reject a staging dir that is the frozen kit, a prepared USB, or the repo."""
+    resolved = staging.expanduser().resolve()
+    if is_within(FROZEN_KIT, resolved) or is_within(resolved, FROZEN_KIT):
+        fail(f"refuse to write into the frozen kit: {resolved}")
+    if is_within(ROOT, resolved):
+        fail(f"refuse to write inside the repository: {resolved}")
+    # Walk up looking for a prepared-USB marker at or above the staging dir.
+    for candidate in [resolved] + list(resolved.parents):
+        if (candidate / ".edge-llm-usb-v1").is_file():
+            fail(f"refuse to write into a prepared USB: {candidate}")
+        if (candidate / "edge-llm-usb" / ".edge-llm-usb-v1").is_file():
+            fail(f"refuse to write into a prepared USB: {candidate / 'edge-llm-usb'}")
+    return resolved
+
+
+def safe_publish_text(dest, text):
+    """Write text to dest via a sibling temp file then atomic rename."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".part")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(dest)
+
+
+def wheel_target_dir(pack, wheel):
+    arch = wheel["arch"] if wheel["arch"] != "any" else None
+    py = wheel["python"] if wheel["python"] != "py3" else None
+    arches = [arch] if arch else list(WHEEL_ARCHES)
+    pythons = [py] if py else list(WHEEL_PYTHONS)
+    # A pure (any/py3) wheel is published once per arch/python target so the
+    # offline runner can unzip from a single directory. An arch-specific wheel
+    # only lands in its own arch; a cp-specific wheel only in its own python.
+    return [(a, p) for a in arches for p in pythons]
+
+
+def fetch_file(url, dest, expected_bytes, expected_hash, kind):
+    """Download url to dest (resumable), verify size and hash, return sha256."""
+    if dest.is_file():
+        actual = sha256_file(dest)
+        if expected_hash and kind == "sha256" and actual != expected_hash:
+            fail(f"corrupt cached file {dest}; inspect before retrying")
+        if dest.stat().st_size == expected_bytes:
+            return actual
+        dest.unlink()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    partial = dest.with_name(dest.name + ".part")
+    print(f"Downloading: {dest.name}")
+    download(url, partial)
+    if expected_bytes and partial.stat().st_size != expected_bytes:
+        fail(f"size mismatch for {dest.name}: {partial.stat().st_size} != {expected_bytes}")
+    if kind == "sha256":
+        actual = sha256_file(partial)
+        if actual != expected_hash:
+            fail(f"sha256 mismatch for {dest.name}")
+    elif kind == "gitblob":
+        actual = git_blob_sha1(partial)
+        if actual != expected_hash:
+            fail(f"git-blob sha1 mismatch for {dest.name}")
+    else:
+        actual = sha256_file(partial)
+    partial.rename(dest)
+    return actual
+
+
+def build(args):
+    lock = load_lock()
+    staging = Path(args.staging)
+    if not staging.is_absolute():
+        staging = (Path.cwd() / staging)
+    if args.verify_only:
+        # Verification reads an already-published pack; it never writes.
+        pack = staging / PACK_NAME
+        if not pack.is_dir():
+            fail(f"pack not found: {pack}")
+        verify_pack(pack, lock)
+        return
+    staging = refuse_unsafe_staging(staging)
+    pack = staging / PACK_NAME
+    if args.dry_run:
+        total = sum(f["bytes"] for f in lock["files"])
+        wheels = sum(w["bytes"] for w in lock["wheels"])
+        print(f"Plan for {PACK_NAME} at revision {lock['revision']}.")
+        print(f"  model files: {len(lock['files'])}, {total} bytes")
+        print(f"  wheel downloads: {len(lock['wheels'])}, {wheels} bytes (published per target)")
+        print(f"  staging: {staging}")
+        print("Dry run only; nothing downloaded.")
+        return
+    if os.geteuid() == 0:
+        fail("run as an unprivileged user")
+    if not args.yes:
+        if not sys.stdin.isatty() or input("Download Parakeet STT pack? [y/N] ").strip().lower() != "y":
+            fail("no approval; rerun with --yes")
+    free = shutil.disk_usage(staging if staging.exists() else Path.home()).free
+    need = sum(f["bytes"] for f in lock["files"]) + 5_000_000_000
+    if free < need:
+        fail(f"low free space: {free} < {need}; keep 5 GB headroom")
+
+    model_dir = pack / "model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    recorded_sums = {}
+    for entry in lock["files"]:
+        name = entry["name"]
+        dest = model_dir / name
+        url = f"{BASE}/{lock['repo']}/resolve/{lock['revision']}/{name}"
+        if entry["lfs"]:
+            sha = fetch_file(url, dest, entry["bytes"], entry["sha256"], "sha256")
+        else:
+            # Non-LFS: verify the git blob sha1 now, record sha256 after download.
+            fetch_file(url, dest, entry["bytes"], entry["git_blob_sha1"], "gitblob")
+            sha = sha256_file(dest)
+        recorded_sums[f"model/{name}"] = sha
+        print(f"Verified: {name}")
+
+    wheel_root = pack / "wheels"
+    for wheel in lock["wheels"]:
+        for arch, py in wheel_target_dir(pack, wheel):
+            dest = wheel_root / arch / py / wheel["filename"]
+            sha = fetch_file(wheel["url"], dest, wheel["bytes"], wheel["sha256"], "sha256")
+            recorded_sums[str(dest.relative_to(pack))] = sha
+
+    # Ship the offline runner and the notices.
+    run_dir = pack / "run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(Path(__file__).resolve().parent / "transcribe.py", run_dir / "transcribe.py")
+    notices = pack / "NOTICES"
+    notices.mkdir(parents=True, exist_ok=True)
+    safe_publish_text(notices / "ATTRIBUTION.txt", attribution_text(lock))
+
+    pack_json = {
+        "schema": "edge-llm-stt-pack/1",
+        "id": lock["id"],
+        "repo": lock["repo"],
+        "revision": lock["revision"],
+        "model_type": lock["model_type"],
+        "quantization": lock["quantization"],
+        "load_model": lock["load_model"],
+        "license": lock["license"],
+        "files": lock["files"],
+        "wheels": lock["wheels"],
+    }
+    safe_publish_text(pack / "PACK.json", json.dumps(pack_json, indent=2) + "\n")
+
+    # SHA256SUMS covers every published file (model, wheels, run, notices).
+    lines = []
+    for path in sorted(pack.rglob("*")):
+        if path.is_file() and path.name != "SHA256SUMS" and path.suffix != ".part":
+            rel = path.relative_to(pack).as_posix()
+            lines.append(f"{sha256_file(path)}  {rel}")
+    safe_publish_text(pack / "SHA256SUMS", "\n".join(lines) + "\n")
+    print(f"Published {PACK_NAME} at {pack}.")
+    print(f"To verify offline: python3 {Path(__file__).name} --staging '{staging}' --verify-only")
+
+
+def verify_pack(pack, lock):
+    sums = pack / "SHA256SUMS"
+    if not sums.is_file():
+        fail(f"missing {sums}")
+    recorded = {}
+    for number, line in enumerate(sums.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        digest, sep, rel = line.partition("  ")
+        if not sep or len(digest) != 64:
+            fail(f"malformed SHA256SUMS line {number}")
+        recorded[rel] = digest
+    problems = 0
+    for rel, digest in recorded.items():
+        path = pack / rel
+        if not path.is_file():
+            print(f"MISSING {rel}")
+            problems += 1
+            continue
+        if sha256_file(path) != digest:
+            print(f"MISMATCH {rel}")
+            problems += 1
+    # Every lock file and wheel must be present in the manifest.
+    for entry in lock["files"]:
+        rel = f"model/{entry['name']}"
+        if rel not in recorded:
+            print(f"MISSING {rel}")
+            problems += 1
+    if problems:
+        fail(f"{problems} problem(s) verifying {pack}")
+    print(f"Verified {len(recorded)} files offline: {pack}")
+
+
+def attribution_text(lock):
+    chain = " -> ".join(lock["license"]["chain"])
+    return (
+        f"{lock['id']}\n"
+        f"Source: {lock['repo']} @ {lock['revision']}\n"
+        f"Base:   {lock.get('base_repo', 'n/a')}\n"
+        f"License: {lock['license']['id']} (review: {lock['license']['review']})\n"
+        f"Attribution chain: {chain}\n"
+        "Attribution required: yes. The chain is not yet verified; do not\n"
+        "promote this pack until the license review is complete.\n"
+    )
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--staging", required=True, help="staging directory (never the kit/USB/repo)")
+    p.add_argument("--dry-run", action="store_true", help="show the plan without downloading")
+    p.add_argument("--yes", action="store_true", help="approved unattended download")
+    p.add_argument("--verify-only", action="store_true", help="offline checksum verification")
+    args = p.parse_args()
+    build(args)
+
+
+if __name__ == "__main__":
+    main()

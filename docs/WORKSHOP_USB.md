@@ -64,6 +64,10 @@ New media includes the LFM3 Q4 base and F16 LoRA in separate checksum bundles. R
 
 These commands are read-only and offline; they do not change v2 runtime behavior. The v2 consumers (`prepare-usb.sh`, `build-arm64-cross.sh`, `usb-build/rehearse.py`) read the manifest through `python3 scripts/usb_manifest.py v2-rows`, with a `models.tsv` fallback only when the manifest is absent.
 
+### Optional Parakeet PT-BR STT pack (research, not on the kit)
+
+The `parakeet-tdt-ptbr-30s-int8` candidate is built into a separate, opt-in offline STT pack; it is never part of the base kit and never enters a manifest total. `python3 scripts/stt-pack/build_parakeet_pack.py --staging /tmp/stt --dry-run` shows the plan, `--yes` downloads and checksums the six INT8 files and the pinned `onnx-asr` wheels into `/tmp/stt/parakeet-tdt-ptbr-30s-int8`, and `--verify-only` re-checks it offline. `bash scripts/stt-pack/rehearse-parakeet.sh --pack /tmp/stt/parakeet-tdt-ptbr-30s-int8` runs the transcription under Docker `--network none` with the pack and the frozen kit samples read-only. INT8 accuracy is unmeasured and the CC-BY-4.0 review is pending, so this stays research-only. See [STT Parakeet pack](STT_PARAKEET_PACK.md).
+
 
 ## Optional K11 Radeon 780M research model pack (not required for workshops)
 

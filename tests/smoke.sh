@@ -199,3 +199,15 @@ if python3 scripts/k11_usb_pack.py --usb "$root" --models bonsai --verify-only >
   echo 'FAIL: K11 research pack accepted corrupted file'; exit 1
 fi
 echo 'PASS: K11 addon catalog, preview, license, checksums and corruption rejection'
+
+# Optional Parakeet PT-BR STT pack: offline checks only, no downloads.
+python3 -m py_compile scripts/stt-pack/build_parakeet_pack.py scripts/stt-pack/transcribe.py tests/test_stt_pack.py
+bash -n scripts/stt-pack/rehearse-parakeet.sh
+python3 -m unittest tests.test_stt_pack >/dev/null
+echo 'PASS: STT Parakeet pack unittest suite'
+stt_plan="$(python3 scripts/stt-pack/build_parakeet_pack.py --staging "$tmp/stt" --dry-run)"
+grep -Fq 'parakeet-tdt-ptbr-30s-int8' <<<"$stt_plan"
+if python3 scripts/stt-pack/build_parakeet_pack.py --staging "$PWD/scripts" --dry-run >/dev/null 2>&1; then
+  echo 'FAIL: STT pack accepted a repo staging path'; exit 1
+fi
+echo 'PASS: STT Parakeet pack dry-run plan and staging rejection'

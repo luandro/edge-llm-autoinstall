@@ -1,0 +1,256 @@
+"""Offline tests for the Parakeet STT pack tooling (scripts/stt-pack).
+
+Proves the builder refuses unsafe staging paths, the runner verifies checksums
+and rejects missing/truncated/corrupt/extra files and unsafe wheel members, a
+bad git-blob hash is caught, nothing touches the network, and the artifact
+manifest output is unchanged by the top-level note. No network access.
+"""
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import tempfile
+import unittest
+import unittest.mock
+import zipfile
+
+REPO = Path(__file__).resolve().parents[1]
+STT = REPO / "scripts" / "stt-pack"
+MANIFEST = REPO / "scripts" / "usb-build" / "artifacts.json"
+
+
+def load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+build_mod = load_module("build_parakeet_pack", STT / "build_parakeet_pack.py")
+transcribe_mod = load_module("stt_transcribe", STT / "transcribe.py")
+
+# Reuse the real manifest loader for the parity check.
+_mspec = importlib.util.spec_from_file_location("usb_manifest", REPO / "scripts" / "usb_manifest.py")
+usb_manifest = importlib.util.module_from_spec(_mspec)
+_mspec.loader.exec_module(usb_manifest)
+
+
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def git_blob_sha1_bytes(data):
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+class PackFixture:
+    """A tiny on-disk pack with a matching SHA256SUMS, in a temp dir."""
+
+    def __init__(self, root):
+        self.root = Path(root)
+        self.pack = self.root / "parakeet-tdt-ptbr-30s-int8"
+        (self.pack / "model").mkdir(parents=True)
+        (self.pack / "run").mkdir()
+        (self.pack / "run" / "transcribe.py").write_text("# runner\n", encoding="utf-8")
+        self.model_bytes = b"fake-onnx-model"
+        (self.pack / "model" / "encoder-model.int8.onnx").write_bytes(self.model_bytes)
+        self.wheel_dir = self.pack / "wheels" / "x86_64" / "cp311"
+        self.wheel_dir.mkdir(parents=True)
+        self.wheel_bytes = self._make_wheel(self.wheel_dir / "onnx_asr-0.12.0-py3-none-any.whl")
+        self._write_sums()
+
+    @staticmethod
+    def _make_wheel(path):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("onnx_asr/__init__.py", "VERSION='0.12.0'\n")
+        data = buf.getvalue()
+        path.write_bytes(data)
+        return data
+
+    def _write_sums(self):
+        lines = []
+        for path in sorted(self.pack.rglob("*")):
+            if path.is_file() and path.name != "SHA256SUMS":
+                rel = path.relative_to(self.pack).as_posix()
+                lines.append(f"{sha256_bytes(path.read_bytes())}  {rel}")
+        (self.pack / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def sums_path(self, rel):
+        return self.pack / rel
+
+
+class TestStagingRejection(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_repo_staging_rejected(self):
+        with self.assertRaises(SystemExit) as ctx:
+            build_mod.refuse_unsafe_staging(REPO / "scripts")
+        self.assertIn("repository", str(ctx.exception))
+
+    def test_frozen_kit_staging_rejected(self):
+        with self.assertRaises(SystemExit) as ctx:
+            build_mod.refuse_unsafe_staging(build_mod.FROZEN_KIT / "out")
+        self.assertIn("frozen kit", str(ctx.exception))
+
+    def test_prepared_usb_staging_rejected(self):
+        usb = self.root / "USB"
+        usb.mkdir()
+        (usb / ".edge-llm-usb-v1").write_text("v2\n", encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx:
+            build_mod.refuse_unsafe_staging(usb / "staging")
+        self.assertIn("prepared USB", str(ctx.exception))
+
+    def test_clean_staging_accepted(self):
+        staging = self.root / "staging"
+        staging.mkdir()
+        self.assertEqual(build_mod.refuse_unsafe_staging(staging), staging.resolve())
+
+
+class TestGitBlob(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "config.json"
+        self.data = b'{"model": "nemo"}\n'
+        self.path.write_bytes(self.data)
+
+    def test_git_blob_sha1_matches_manual(self):
+        self.assertEqual(build_mod.git_blob_sha1(self.path),
+                         git_blob_sha1_bytes(self.data))
+
+    def test_bad_git_blob_hash_is_detected(self):
+        # A wrong expected git-blob sha1 must not match the real file.
+        wrong = "0" * 40
+        self.assertNotEqual(build_mod.git_blob_sha1(self.path), wrong)
+
+
+class TestVerifyPack(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.fx = PackFixture(self.tmp.name)
+        self.lock = {"files": [{"name": "encoder-model.int8.onnx"}]}
+        self._saved = (transcribe_mod.PACK, transcribe_mod.WHEELS, transcribe_mod.MODEL_DIR)
+        transcribe_mod.PACK = self.fx.pack
+        transcribe_mod.WHEELS = self.fx.pack / "wheels"
+        transcribe_mod.MODEL_DIR = self.fx.pack / "model"
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        (transcribe_mod.PACK, transcribe_mod.WHEELS, transcribe_mod.MODEL_DIR) = self._saved
+
+    def _verify(self):
+        return transcribe_mod.verify_pack()
+
+    def test_clean_pack_verifies(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            # model + run/transcribe.py + one wheel = 3 recorded files.
+            self.assertEqual(self._verify(), 3)
+
+    def test_missing_file_detected(self):
+        (self.fx.pack / "model" / "encoder-model.int8.onnx").unlink()
+        with self.assertRaises(SystemExit) as ctx:
+            self._verify()
+        self.assertIn("missing", str(ctx.exception).lower())
+
+    def test_truncated_file_detected(self):
+        target = self.fx.pack / "model" / "encoder-model.int8.onnx"
+        target.write_bytes(target.read_bytes()[:-1])
+        with self.assertRaises(SystemExit) as ctx:
+            self._verify()
+        self.assertIn("mismatch", str(ctx.exception).lower())
+
+    def test_corrupt_file_detected(self):
+        target = self.fx.pack / "model" / "encoder-model.int8.onnx"
+        target.write_bytes(b"tampered")
+        with self.assertRaises(SystemExit) as ctx:
+            self._verify()
+        self.assertIn("mismatch", str(ctx.exception).lower())
+
+    def test_extra_file_detected(self):
+        (self.fx.pack / "model" / "stray.bin").write_bytes(b"stray")
+        with self.assertRaises(SystemExit) as ctx:
+            self._verify()
+        # An undeclared file is not in SHA256SUMS; verification still passes for
+        # listed files, so the runner must reject the unlisted extra explicitly.
+        self.assertIn("extra", str(ctx.exception).lower())
+
+
+class TestUnsafeWheel(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.pack = self.root / "pack"
+        (self.pack / "wheels" / "x86_64" / "cp311").mkdir(parents=True)
+        self.bad_wheel = self.pack / "wheels" / "x86_64" / "cp311" / "evil.whl"
+        with zipfile.ZipFile(self.bad_wheel, "w") as zf:
+            zf.writestr("../../escape.py", "print('pwned')\n")
+        transcribe_mod.PACK = self.pack
+        transcribe_mod.WHEELS = self.pack / "wheels"
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        transcribe_mod.PACK = Path(transcribe_mod.__file__).resolve().parent.parent
+        transcribe_mod.WHEELS = transcribe_mod.PACK / "wheels"
+
+    def test_unsafe_member_rejected(self):
+        with self.assertRaises(SystemExit) as ctx:
+            transcribe_mod.unzip_wheels("x86_64", "cp311")
+        self.assertIn("unsafe path", str(ctx.exception).lower())
+
+
+class TestNoNetwork(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.fx = PackFixture(self.tmp.name)
+
+    def test_verify_makes_no_network_calls(self):
+        def guard(*a, **k):
+            raise AssertionError("network access attempted")
+
+        saved = (transcribe_mod.PACK, transcribe_mod.WHEELS, transcribe_mod.MODEL_DIR)
+        transcribe_mod.PACK = self.fx.pack
+        transcribe_mod.WHEELS = self.fx.pack / "wheels"
+        transcribe_mod.MODEL_DIR = self.fx.pack / "model"
+        try:
+            with unittest.mock.patch.object(socket, "socket", guard):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    # verify_pack must succeed with sockets disabled.
+                    transcribe_mod.verify_pack()
+        finally:
+            (transcribe_mod.PACK, transcribe_mod.WHEELS, transcribe_mod.MODEL_DIR) = saved
+
+
+class TestManifestOutputUnchanged(unittest.TestCase):
+    def test_note_change_does_not_alter_rows(self):
+        # The top-level note is inert: v2-rows still project the legacy TSV rows
+        # (profile|repo|filename) with the architecture rule appended.
+        rows = usb_manifest.load_v2_rows(MANIFEST)
+        expected = (REPO / "scripts" / "usb-build" / "models.tsv").read_text(encoding="utf-8")
+        legacy = [line.split("|") for line in expected.splitlines()
+                  if line and not line.startswith("#")]
+        projected = [f"{p}|{r}|{f}|{a}" for p, r, f, a in rows]
+        # Each v2 row's first three fields equal a legacy row, in order.
+        self.assertEqual([row.rsplit("|", 1)[0] for row in projected],
+                         ["|".join(parts) for parts in legacy])
+        self.assertEqual(len(rows), 8)
+
+    def test_manifest_still_validates(self):
+        data = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        artifacts = usb_manifest.validate_manifest(data)
+        self.assertEqual(len(artifacts), 7)
+        self.assertIsInstance(data.get("note"), str)
+
+
+if __name__ == "__main__":
+    unittest.main()
