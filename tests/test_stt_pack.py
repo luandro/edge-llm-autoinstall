@@ -48,7 +48,7 @@ def git_blob_sha1_bytes(data):
 
 
 class PackFixture:
-    """A tiny on-disk pack with a matching SHA256SUMS, in a temp dir."""
+    """A tiny on-disk pack with a matching SHA256SUMS and a full lock."""
 
     def __init__(self, root):
         self.root = Path(root)
@@ -61,6 +61,22 @@ class PackFixture:
         self.wheel_dir = self.pack / "wheels" / "x86_64" / "cp311"
         self.wheel_dir.mkdir(parents=True)
         self.wheel_bytes = self._make_wheel(self.wheel_dir / "onnx_asr-0.12.0-py3-none-any.whl")
+        self.lock = {
+            "files": [{
+                "name": "encoder-model.int8.onnx",
+                "bytes": len(self.model_bytes),
+                "lfs": True,
+                "sha256": sha256_bytes(self.model_bytes),
+                "git_blob_sha1": None,
+            }],
+            "wheels": [{
+                "filename": "onnx_asr-0.12.0-py3-none-any.whl",
+                "arch": "x86_64",
+                "python": "cp311",
+                "bytes": len(self.wheel_bytes),
+                "sha256": sha256_bytes(self.wheel_bytes),
+            }],
+        }
         self._write_sums()
 
     @staticmethod
@@ -93,6 +109,24 @@ class TestStagingRejection(unittest.TestCase):
     def test_repo_staging_rejected(self):
         with self.assertRaises(SystemExit) as ctx:
             build_mod.refuse_unsafe_staging(REPO / "scripts")
+        self.assertIn("repository", str(ctx.exception))
+
+    def test_repo_root_staging_rejected(self):
+        # ROOT is the real repo root, so the repo root itself is refused.
+        self.assertEqual(build_mod.ROOT, REPO)
+        with self.assertRaises(SystemExit) as ctx:
+            build_mod.refuse_unsafe_staging(REPO)
+        self.assertIn("repository", str(ctx.exception))
+
+    def test_repo_docs_staging_rejected(self):
+        # A staging dir under docs/ (not just scripts/) must be refused.
+        with self.assertRaises(SystemExit) as ctx:
+            build_mod.refuse_unsafe_staging(REPO / "docs" / "stt")
+        self.assertIn("repository", str(ctx.exception))
+
+    def test_repo_tmp_staging_rejected(self):
+        with self.assertRaises(SystemExit) as ctx:
+            build_mod.refuse_unsafe_staging(REPO / "tmp" / "stt")
         self.assertIn("repository", str(ctx.exception))
 
     def test_frozen_kit_staging_rejected(self):
@@ -132,12 +166,47 @@ class TestGitBlob(unittest.TestCase):
         self.assertNotEqual(build_mod.git_blob_sha1(self.path), wrong)
 
 
+class TestCachedGitBlob(unittest.TestCase):
+    """A cached non-LFS file must be re-downloaded when its git-blob sha1 differs."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dest = Path(self.tmp.name) / "config.json"
+        self.good = b'{"model": "nemo"}\n'
+        self.tampered = b'{"model": "evil"}\n'  # same length as good
+        self.sha = git_blob_sha1_bytes(self.good)
+
+    def _run(self):
+        calls = {"n": 0}
+
+        def fake_download(url, partial):
+            calls["n"] += 1
+            partial.write_bytes(self.good)
+
+        with unittest.mock.patch.object(build_mod, "download", fake_download):
+            with contextlib.redirect_stdout(io.StringIO()):
+                build_mod.fetch_file("http://x/config.json", self.dest,
+                                     len(self.good), self.sha, "gitblob")
+        return calls["n"]
+
+    def test_same_size_tamper_redownloads(self):
+        self.assertEqual(len(self.tampered), len(self.good))
+        self.dest.write_bytes(self.tampered)
+        self.assertEqual(self._run(), 1)
+        self.assertEqual(self.dest.read_bytes(), self.good)
+
+    def test_matching_cache_not_redownloaded(self):
+        self.dest.write_bytes(self.good)
+        self.assertEqual(self._run(), 0)
+
+
 class TestVerifyPack(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.fx = PackFixture(self.tmp.name)
-        self.lock = {"files": [{"name": "encoder-model.int8.onnx"}]}
+        self.lock = self.fx.lock
         self._saved = (transcribe_mod.PACK, transcribe_mod.WHEELS, transcribe_mod.MODEL_DIR)
         transcribe_mod.PACK = self.fx.pack
         transcribe_mod.WHEELS = self.fx.pack / "wheels"
@@ -184,6 +253,61 @@ class TestVerifyPack(unittest.TestCase):
         self.assertIn("extra", str(ctx.exception).lower())
 
 
+class TestBuildVerifyOnly(unittest.TestCase):
+    """--verify-only must require the complete locked inventory and fail closed."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.fx = PackFixture(self.tmp.name)
+        self.lock = self.fx.lock
+
+    def _verify(self):
+        buf = io.StringIO()
+        self.last_out = ""
+        try:
+            with contextlib.redirect_stdout(buf):
+                build_mod.verify_pack(self.fx.pack, self.lock)
+        finally:
+            self.last_out = buf.getvalue()
+
+    def test_clean_pack_verifies(self):
+        self._verify()  # must not raise
+
+    def test_missing_model_file_rejected(self):
+        (self.fx.pack / "model" / "encoder-model.int8.onnx").unlink()
+        with self.assertRaises(SystemExit) as ctx:
+            self._verify()
+        self.assertIn("missing", (self.last_out + str(ctx.exception)).lower())
+
+    def test_missing_wheel_and_row_rejected(self):
+        # Delete the wheel AND drop its SHA256SUMS row: the locked inventory
+        # must still require it, so verification fails closed.
+        (self.fx.wheel_dir / "onnx_asr-0.12.0-py3-none-any.whl").unlink()
+        kept = [ln for ln in (self.fx.pack / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+                if "onnx_asr-0.12.0-py3-none-any.whl" not in ln]
+        (self.fx.pack / "SHA256SUMS").write_text("\n".join(kept) + "\n", encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx:
+            self._verify()
+        self.assertIn("missing", (self.last_out + str(ctx.exception)).lower())
+
+    def test_changed_model_bytes_with_updated_sums_rejected(self):
+        # Rewrite the model bytes and recompute SHA256SUMS to match: the pinned
+        # lock digest must still reject the change.
+        target = self.fx.pack / "model" / "encoder-model.int8.onnx"
+        target.write_bytes(b"tampered-model-bytes")
+        self.fx._write_sums()
+        with self.assertRaises(SystemExit) as ctx:
+            self._verify()
+        self.assertIn("mismatch", (self.last_out + str(ctx.exception)).lower())
+
+    def test_extra_file_rejected(self):
+        (self.fx.pack / "model" / "stray.bin").write_bytes(b"stray")
+        with self.assertRaises(SystemExit) as ctx:
+            self._verify()
+        self.assertIn("extra", (self.last_out + str(ctx.exception)).lower())
+
+
 class TestUnsafeWheel(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -203,8 +327,9 @@ class TestUnsafeWheel(unittest.TestCase):
         transcribe_mod.WHEELS = transcribe_mod.PACK / "wheels"
 
     def test_unsafe_member_rejected(self):
-        with self.assertRaises(SystemExit) as ctx:
-            transcribe_mod.unzip_wheels("x86_64", "cp311")
+        with tempfile.TemporaryDirectory() as dest:
+            with self.assertRaises(SystemExit) as ctx:
+                transcribe_mod.unzip_wheels("x86_64", "cp311", Path(dest))
         self.assertIn("unsafe path", str(ctx.exception).lower())
 
 

@@ -22,7 +22,9 @@ import time
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
-ROOT = Path(__file__).resolve().parent.parent
+# The real repository root (two levels above scripts/stt-pack/), so staging
+# paths anywhere inside the repo are refused, not just inside scripts/.
+ROOT = Path(__file__).resolve().parents[2]
 LOCK = Path(__file__).resolve().parent / "parakeet-30s-int8.lock.json"
 PACK_NAME = "parakeet-tdt-ptbr-30s-int8"
 BASE = "https://huggingface.co"
@@ -145,12 +147,21 @@ def wheel_target_dir(pack, wheel):
 
 def fetch_file(url, dest, expected_bytes, expected_hash, kind):
     """Download url to dest (resumable), verify size and hash, return sha256."""
-    if dest.is_file():
-        actual = sha256_file(dest)
-        if expected_hash and kind == "sha256" and actual != expected_hash:
-            fail(f"corrupt cached file {dest}; inspect before retrying")
-        if dest.stat().st_size == expected_bytes:
-            return actual
+    if dest.is_file() and dest.stat().st_size == expected_bytes:
+        if kind == "sha256" and expected_hash:
+            if sha256_file(dest) != expected_hash:
+                fail(f"corrupt cached file {dest}; inspect before retrying")
+            return expected_hash
+        if kind == "gitblob" and expected_hash:
+            # A same-size edit to a non-LFS file must not survive a rebuild:
+            # verify the pinned git-blob sha1 and re-download on mismatch.
+            if git_blob_sha1(dest) == expected_hash:
+                return sha256_file(dest)
+            print(f"Re-downloading cached file (git-blob mismatch): {dest.name}")
+        else:
+            return sha256_file(dest)
+        dest.unlink()
+    elif dest.exists():
         dest.unlink()
     dest.parent.mkdir(parents=True, exist_ok=True)
     partial = dest.with_name(dest.name + ".part")
@@ -272,8 +283,12 @@ def verify_pack(pack, lock):
         digest, sep, rel = line.partition("  ")
         if not sep or len(digest) != 64:
             fail(f"malformed SHA256SUMS line {number}")
+        if rel in recorded:
+            fail(f"duplicate SHA256SUMS entry {rel}")
         recorded[rel] = digest
     problems = 0
+
+    # 1) Every file listed in SHA256SUMS must exist and match its digest.
     for rel, digest in recorded.items():
         path = pack / rel
         if not path.is_file():
@@ -283,12 +298,48 @@ def verify_pack(pack, lock):
         if sha256_file(path) != digest:
             print(f"MISMATCH {rel}")
             problems += 1
-    # Every lock file and wheel must be present in the manifest.
+
+    # 2) The complete locked inventory must be present with its pinned size and
+    #    digest, independent of SHA256SUMS: LFS files use sha256, non-LFS files
+    #    use the git-blob sha1, and every published wheel copy uses its sha256.
+    #    This fails closed when a wheel (and its checksum row) is missing, and
+    #    when model bytes change even if SHA256SUMS is rewritten to match.
+    expected = {}
     for entry in lock["files"]:
         rel = f"model/{entry['name']}"
-        if rel not in recorded:
+        if entry["lfs"]:
+            expected[rel] = (entry["bytes"], "sha256", entry["sha256"])
+        else:
+            expected[rel] = (entry["bytes"], "gitblob", entry["git_blob_sha1"])
+    for wheel in lock["wheels"]:
+        for arch, py in wheel_target_dir(pack, wheel):
+            rel = f"wheels/{arch}/{py}/{wheel['filename']}"
+            expected[rel] = (wheel["bytes"], "sha256", wheel["sha256"])
+    for rel, (size, kind, digest) in expected.items():
+        path = pack / rel
+        if not path.is_file():
             print(f"MISSING {rel}")
             problems += 1
+            continue
+        if path.stat().st_size != size:
+            print(f"SIZE MISMATCH {rel}: {path.stat().st_size} != {size}")
+            problems += 1
+            continue
+        actual = sha256_file(path) if kind == "sha256" else git_blob_sha1(path)
+        if actual != digest:
+            print(f"MISMATCH {rel}")
+            problems += 1
+
+    # 3) Reject any file on disk that is neither locked inventory nor recorded.
+    allowed = set(expected) | set(recorded) | {"SHA256SUMS"}
+    for path in sorted(pack.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(pack).as_posix()
+        if rel not in allowed:
+            print(f"EXTRA {rel}")
+            problems += 1
+
     if problems:
         fail(f"{problems} problem(s) verifying {pack}")
     print(f"Verified {len(recorded)} files offline: {pack}")

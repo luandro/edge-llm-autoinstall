@@ -210,4 +210,10 @@ grep -Fq 'parakeet-tdt-ptbr-30s-int8' <<<"$stt_plan"
 if python3 scripts/stt-pack/build_parakeet_pack.py --staging "$PWD/scripts" --dry-run >/dev/null 2>&1; then
   echo 'FAIL: STT pack accepted a repo staging path'; exit 1
 fi
+if python3 scripts/stt-pack/build_parakeet_pack.py --staging "$PWD" --dry-run >/dev/null 2>&1; then
+  echo 'FAIL: STT pack accepted the repo root as staging'; exit 1
+fi
+if python3 scripts/stt-pack/build_parakeet_pack.py --staging "$PWD/docs" --dry-run >/dev/null 2>&1; then
+  echo 'FAIL: STT pack accepted a docs/ staging path'; exit 1
+fi
 echo 'PASS: STT Parakeet pack dry-run plan and staging rejection'

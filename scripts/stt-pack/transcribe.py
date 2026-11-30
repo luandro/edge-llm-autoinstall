@@ -61,13 +61,14 @@ def verify_pack():
             fail(f"pack file escapes the pack: {rel}")
         if sha256_file(path) != digest:
             fail(f"checksum mismatch: {rel}")
-    # Reject any file on disk that the manifest does not record. The runtime
-    # .site directory (unzipped wheels) and SHA256SUMS itself are expected.
+    # Reject any file on disk that the manifest does not record. SHA256SUMS
+    # itself is the only expected unlisted file: wheels are unzipped into a
+    # TemporaryDirectory outside the pack, so no .site dir is ever created here.
     for path in sorted(PACK.rglob("*")):
         if not path.is_file():
             continue
         rel = path.relative_to(PACK).as_posix()
-        if rel == "SHA256SUMS" or rel == ".site" or rel.startswith(".site/"):
+        if rel == "SHA256SUMS":
             continue
         if rel not in recorded:
             fail(f"extra file not in SHA256SUMS: {rel}")
@@ -81,11 +82,10 @@ def target_dir():
     return arch, py
 
 
-def unzip_wheels(arch, py):
+def unzip_wheels(arch, py, dest):
     src = WHEELS / arch / py
     if not src.is_dir():
         fail(f"no wheels for {arch}/{py}: {src}")
-    dest = Path(tempfile.mkdtemp(prefix="stt-site-"))
     for wheel in sorted(src.glob("*.whl")):
         with zipfile.ZipFile(wheel) as zf:
             for member in zf.namelist():
@@ -94,7 +94,6 @@ def unzip_wheels(arch, py):
                 if pure.is_absolute() or ".." in pure.parts:
                     fail(f"unsafe path in wheel {wheel.name}: {member}")
             zf.extractall(dest)
-    return dest
 
 
 def main():
@@ -110,13 +109,18 @@ def main():
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
     arch, py = target_dir()
-    site = unzip_wheels(arch, py)
-    sys.path.insert(0, str(site))
+    # Scope extraction AND inference to a TemporaryDirectory so the unzipped
+    # wheels are always removed, including on failure (matters on RAM-backed
+    # /tmp on a Pi).
+    with tempfile.TemporaryDirectory(prefix="stt-site-") as tmp:
+        site = Path(tmp)
+        unzip_wheels(arch, py, site)
+        sys.path.insert(0, str(site))
 
-    import onnx_asr  # noqa: E402  (import after sys.path is set)
+        import onnx_asr  # noqa: E402  (import after sys.path is set)
 
-    model = onnx_asr.load_model("nemo-conformer-tdt", MODEL_DIR, quantization="int8")
-    text = model.recognize(args.wav)
+        model = onnx_asr.load_model("nemo-conformer-tdt", MODEL_DIR, quantization="int8")
+        text = model.recognize(args.wav)
     print(text)
 
     if args.expect_pt:
