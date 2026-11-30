@@ -172,6 +172,9 @@ fi
 echo 'PASS: v2-rows manifest/fallback/fail-closed'
 # Optional K11 research bundle offline checks; no downloads/hardware needed.
 python3 -m py_compile scripts/k11_usb_pack.py scripts/serve_k11_pack.py scripts/k11_runtime.py
+# The dedicated K11 suites run here too, not only in CI: they are the
+# strongest gate coverage and must not be skippable.
+python3 -m unittest tests.test_k11_serve tests.test_k11_usb_pack >/dev/null
 k11_preview="$(python3 scripts/k11_usb_pack.py --dry-run --models bonsai,inkling,qwen)"
 grep -Fq 'Files: 8' <<<"$k11_preview"
 k11_full="$(python3 scripts/k11_usb_pack.py --dry-run --models all)"
@@ -207,6 +210,15 @@ if python3 scripts/serve_k11_pack.py --usb "$root" --model bonsai --server "$tmp
 fi
 if python3 scripts/serve_k11_pack.py --usb "$root" --model bonsai --server "$tmp/k11bin/llama-server-unknown" >/dev/null 2>&1; then
   echo 'FAIL: unknown llama.cpp version accepted for Bonsai Q2_0'; exit 1
+fi
+# --self-test is only for an unverifiable version. A proven-too-old build must
+# still refuse: its fluent output is exactly what the gate exists to catch.
+if python3 scripts/serve_k11_pack.py --usb "$root" --model bonsai --server "$tmp/k11bin/llama-server-old" --self-test >/dev/null 2>&1; then
+  echo 'FAIL: --self-test overrode a proven-too-old llama.cpp'; exit 1
+fi
+# Conflicting modes would report a success they did not perform.
+if python3 scripts/serve_k11_pack.py --dry-run --preflight --model bonsai >/dev/null 2>&1; then
+  echo 'FAIL: --dry-run --preflight accepted'; exit 1
 fi
 echo 'PASS: K11 runtime preflight fails closed on old/unknown llama.cpp'
 bash prepare-usb.sh --dry-run --include-k11 --k11-models bonsai,inkling,qwen > "$tmp/k11-prepare-plan.txt"

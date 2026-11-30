@@ -90,15 +90,21 @@ class Downloader(unittest.TestCase):
 
         return self._main(argv, fake_urlopen)
 
-    def _main(self, argv, fake_urlopen):
+    def _main(self, argv, fake_urlopen, capture=True):
+        """Run main(). With capture=False, SystemExit propagates to the caller."""
         out = io.StringIO()
+        err = io.StringIO()
+        self.last_stderr = err
         code = 0
         with unittest.mock.patch.object(k11_usb_pack, "urlopen", fake_urlopen), \
                 unittest.mock.patch("builtins.input", return_value="y"), \
                 unittest.mock.patch.object(k11_usb_pack.os, "geteuid", return_value=1000), \
                 unittest.mock.patch.object(k11_usb_pack.os, "access", return_value=True), \
                 unittest.mock.patch.object(sys, "argv", ["k11_usb_pack.py", *argv]), \
-                unittest.mock.patch("sys.stdout", out):
+                unittest.mock.patch("sys.stdout", out), \
+                unittest.mock.patch("sys.stderr", err):
+            if not capture:
+                k11_usb_pack.main()
             try:
                 k11_usb_pack.main()
             except SystemExit as exc:
@@ -148,9 +154,13 @@ class Downloader(unittest.TestCase):
         self.assertNotEqual(code, 0, out)
         self.assertEqual(self.dest.read_bytes(), b"partial garbage")
 
-    def test_dry_run_writes_nothing(self):
+    def test_dry_run_writes_nothing_and_makes_no_network_call(self):
         before = sorted(str(p.relative_to(self.usb)) for p in self.usb.rglob("*"))
-        code, out = self._run(["--models", "bonsai", "--dry-run"])
+
+        def no_network(request, timeout=None):
+            raise AssertionError(f"dry run made a network call: {request.full_url}")
+
+        code, out = self._main(["--models", "bonsai", "--dry-run"], no_network)
         self.assertEqual(code, 0, out)
         after = sorted(str(p.relative_to(self.usb)) for p in self.usb.rglob("*"))
         self.assertEqual(before, after)
@@ -158,8 +168,12 @@ class Downloader(unittest.TestCase):
 
     def test_verify_only_checks_without_network(self):
         self._run(self._argv())
-        code, out = self._run(["--usb", str(self.usb), "--models", "bonsai",
-                               "--verify-only"])
+
+        def no_network(request, timeout=None):
+            raise AssertionError(f"verify-only made a network call: {request.full_url}")
+
+        code, out = self._main(["--usb", str(self.usb), "--models", "bonsai",
+                                "--verify-only"], no_network)
         self.assertEqual(code, 0, out)
         self.assertIn("Verified 1 files offline", out)
 
@@ -173,9 +187,14 @@ class Downloader(unittest.TestCase):
 
     def test_twil_requires_acknowledgement(self):
         # Without --accept-noncommercial the run must stop before any download,
-        # whatever the operator would answer.
-        code, out = self._run(["--usb", str(self.usb), "--models", "twil"])
-        self.assertNotEqual(code, 0, out)
+        # whatever the operator would answer. fail() raises SystemExit with the
+        # message, so assert on the message itself: losing it would let a
+        # regression through as a generic non-zero exit.
+        with self.assertRaises(SystemExit) as caught:
+            self._main(["--usb", str(self.usb), "--models", "twil"],
+                       lambda request, timeout=None: self.fail("no network expected"),
+                       capture=False)
+        self.assertIn("NON-COMMERCIAL", str(caught.exception))
         self.assertFalse(self.dest.exists())
 
     def test_twil_with_acknowledgement_downloads(self):

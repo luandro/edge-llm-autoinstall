@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -43,16 +44,50 @@ class VersionParsing(unittest.TestCase):
         self.assertEqual(k11_runtime.parse_build("version: 3456 (abc1234)"), 3456)
         self.assertEqual(k11_runtime.parse_build("version: b11556 (abc1234)"), 11556)
         self.assertEqual(k11_runtime.parse_build("llama.cpp version: 6688 (0e0a)"), 6688)
-        self.assertEqual(k11_runtime.parse_build("build: b4000 (x)"), 4000)
+
+    def test_a_bare_build_token_is_not_evidence(self):
+        # The fallback is reached exactly when the real version line is
+        # missing, so an unrelated b-token must not approve a runtime.
+        self.assertIsNone(k11_runtime.parse_build("llama-server (b12000)"))
+        self.assertIsNone(k11_runtime.parse_build("build 12000"))
+
+    def test_a_nonzero_exit_is_not_evidence(self):
+        # probe_version must reject output from a command that failed.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "llama-server"
+            path.write_text('#!/usr/bin/env bash\necho "version: b12000"\nexit 3\n',
+                            encoding="utf-8")
+            path.chmod(0o755)
+            self.assertIsNone(k11_runtime.probe_version(str(path)))
+
+    def test_oversized_and_huge_numbers_are_refused(self):
+        self.assertIsNone(k11_runtime.parse_build("version: " + "9" * 5000))
+        self.assertIsNone(k11_runtime.parse_build(""))
+        self.assertIsNone(k11_runtime.parse_build("x" * 200000))
 
     def test_unknown_and_garbled_output_is_none(self):
         for text in ("", "llama-server", "version: unknown", "garbage \x00\x01"):
             with self.subTest(text=text):
                 self.assertIsNone(k11_runtime.parse_build(text))
 
-    def test_missing_or_non_executable_binary_is_none(self):
+    def test_missing_non_executable_and_directory_are_none(self):
         self.assertIsNone(k11_runtime.probe_version(""))
         self.assertIsNone(k11_runtime.probe_version("/nonexistent/llama-server"))
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = Path(tmp) / "plain"
+            plain.write_text("data", encoding="utf-8")
+            self.assertIsNone(k11_runtime.probe_version(str(plain)), "non-executable")
+            self.assertIsNone(k11_runtime.probe_version(tmp), "directory")
+
+    def test_resolve_server_returns_one_absolute_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "llama-server"
+            path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            path.chmod(0o755)
+            resolved = k11_runtime.resolve_server(str(path))
+            self.assertTrue(os.path.isabs(resolved))
+            self.assertEqual(resolved, str(path.resolve()))
+        self.assertIsNone(k11_runtime.resolve_server("no-such-binary-anywhere"))
 
 
 class BuildGate(unittest.TestCase):
@@ -68,6 +103,16 @@ class BuildGate(unittest.TestCase):
         with self.assertRaises(k11_runtime.PreflightError) as caught:
             k11_runtime.require_build("bonsai", None)
         self.assertIn("could not be determined", str(caught.exception))
+
+    def test_a_proven_old_build_has_no_override(self):
+        # The message must not offer --self-test for a proven-too-old build:
+        # an old binary's fluent output is what the gate exists to catch.
+        with self.assertRaises(k11_runtime.PreflightError) as caught:
+            k11_runtime.require_build("bonsai", 11555)
+        message = str(caught.exception)
+        self.assertIn("b11556", message)
+        # It may mention --self-test only to say it cannot help.
+        self.assertIn("cannot override", message)
 
     def test_ungated_group_is_not_version_checked(self):
         k11_runtime.require_build("qwen", None)
@@ -104,6 +149,43 @@ class ModelFile(unittest.TestCase):
     def test_missing_file_is_refused(self):
         with self.assertRaises(k11_runtime.PreflightError):
             k11_runtime.check_model_file("bonsai", self.root / "absent.gguf")
+
+    def test_u16_metadata_is_accepted(self):
+        # `split.no` and `split.count` are u16 in real GGUFs. Missing types
+        # 0-3 made every real model fail with "unknown GGUF value type".
+        path = self._write("m.gguf", gguf("split.no", "7"))
+        self.assertIn("GGUF v3", k11_runtime.check_model_file("bonsai", path))
+
+    def test_large_token_array_is_accepted(self):
+        # A real tokenizer holds 150k+ tokens; a small per-array cap would
+        # reject every real model. The aggregate budget bounds the work.
+        path = self.root / "big.gguf"
+        key = b"tokenizer.ggml.tokens"
+        entry = struct.pack("<I", 8) + struct.pack("<Q", 200000)
+        for _ in range(200000):
+            entry += struct.pack("<Q", 3) + b"tok"
+        header = (b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", 0)
+                  + struct.pack("<Q", 1)
+                  + struct.pack("<Q", len(key)) + key
+                  + struct.pack("<I", 9) + entry)
+        path.write_bytes(header)
+        self.assertIn("GGUF v3", k11_runtime.check_model_file("bonsai", path))
+
+    def test_nested_array_is_refused(self):
+        path = self.root / "nested.gguf"
+        inner = struct.pack("<I", 8) + struct.pack("<Q", 1) + struct.pack("<Q", 1) + b"a"
+        entry = struct.pack("<I", 9) + struct.pack("<Q", 1) + inner
+        header = (b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", 0)
+                  + struct.pack("<Q", 1) + struct.pack("<Q", 3) + b"a.b" + entry)
+        path.write_bytes(header)
+        with self.assertRaises(k11_runtime.PreflightError):
+            k11_runtime.check_model_file("bonsai", path)
+
+    def test_unsupported_gguf_version_is_refused(self):
+        path = self._write("m.gguf", b"GGUF" + struct.pack("<I", 99) + b"\x00" * 32)
+        with self.assertRaises(k11_runtime.PreflightError) as caught:
+            k11_runtime.check_model_file("bonsai", path)
+        self.assertIn("unsupported GGUF version", str(caught.exception))
 
 
 class FakeServer(unittest.TestCase):
@@ -143,6 +225,9 @@ class FakeServer(unittest.TestCase):
                 "        self.send_header('Content-Length',str(len(body)))\n"
                 "        self.end_headers()\n"
                 "        self.wfile.write(body)\n"
+                # A stable argv marker so the orphan test can match this
+                # process alone, never an unrelated http.server.
+                "import sys as _s; _s.argv.append('k11-self-test-marker')\n"
                 "http.server.HTTPServer(('127.0.0.1',int(port)),H).serve_forever()\n"
                 "PY\n"
             )
@@ -156,6 +241,16 @@ class FakeServer(unittest.TestCase):
         model.write_bytes(gguf())
         report = k11_runtime.self_test(str(server), model, "bonsai", timeout=60)
         self.assertIn("self-test answered", report)
+
+    def test_self_test_rejects_fluent_but_wrong_answer(self):
+        # The failure mode this test exists for: an incompatible runtime
+        # answering fluently. A non-empty answer must not be enough.
+        server = self._server("version: b12000 (abc)", answer="Sure, here is a long reply.")
+        model = self.root / "m.gguf"
+        model.write_bytes(gguf())
+        with self.assertRaises(k11_runtime.PreflightError) as caught:
+            k11_runtime.self_test(str(server), model, "bonsai", timeout=30)
+        self.assertIn("not the expected", str(caught.exception))
 
     def test_self_test_rejects_an_empty_answer(self):
         server = self._server("version: b12000 (abc)", answer="")
@@ -173,6 +268,20 @@ class FakeServer(unittest.TestCase):
         with self.assertRaises(k11_runtime.PreflightError) as caught:
             k11_runtime.self_test(str(server), model, "bonsai", timeout=30)
         self.assertIn("exited with 7", str(caught.exception))
+
+    def test_self_test_leaves_no_process_behind(self):
+        # The stub is a shell wrapping python, so signalling only the direct
+        # child would leave python holding the port. The whole group must go.
+        # Match only this fixture's marker: the machine may run other
+        # http.server instances that must not be touched or counted.
+        server = self._server("version: b12000 (abc)")
+        model = self.root / "m.gguf"
+        model.write_bytes(gguf())
+        k11_runtime.self_test(str(server), model, "bonsai", timeout=60)
+        time.sleep(1)
+        result = subprocess.run(["pgrep", "-f", "k11-self-test-marker"],
+                                text=True, capture_output=True)
+        self.assertEqual(result.stdout.strip(), "", "self-test left a server running")
 
 
 class LauncherPreflight(unittest.TestCase):
@@ -223,6 +332,49 @@ class LauncherPreflight(unittest.TestCase):
                         "--server", str(server))
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("b11556", run.stderr)
+
+    def test_old_runtime_fails_even_with_self_test(self):
+        # The blocker both reviewers found: --self-test must not unlock a
+        # proven-too-old runtime, whose fluent output is what the gate catches.
+        server = self._server("version: b11000 (abc)")
+        run = self._run("--usb", str(self.usb), "--model", "bonsai",
+                        "--server", str(server), "--self-test")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("b11556", run.stderr)
+        self.assertNotIn("self-test answered", run.stdout)
+
+    def test_unknown_runtime_needs_self_test(self):
+        # An unverifiable version refuses without --self-test...
+        server = self._server("llama-server")
+        run = self._run("--usb", str(self.usb), "--model", "bonsai",
+                        "--server", str(server))
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("could not be determined", run.stderr)
+
+    def test_dry_run_and_preflight_are_rejected_together(self):
+        # A dry run that printed "preflight OK" after checking nothing would
+        # give a script gating on exit 0 a false pass.
+        run = self._run("--dry-run", "--preflight", "--model", "bonsai")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertNotIn("preflight OK", run.stdout)
+
+    def test_preflight_never_launches(self):
+        # --preflight must verify and exit: no exec, so no "Launch:" exec and
+        # no server. The stub would exit 0 if it were run as the server.
+        server = self._server("version: b12000 (abc)")
+        run = self._run("--usb", str(self.usb), "--model", "bonsai",
+                        "--server", str(server), "--preflight")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("preflight OK", run.stdout)
+        self.assertIn("not launching", run.stdout)
+
+    def test_server_must_be_an_executable_file(self):
+        plain = self.root / "not-executable"
+        plain.write_text("data", encoding="utf-8")
+        run = self._run("--usb", str(self.usb), "--model", "bonsai",
+                        "--server", str(plain))
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("not an executable file", run.stderr)
 
     def test_unknown_runtime_fails_closed(self):
         server = self._server("llama-server")

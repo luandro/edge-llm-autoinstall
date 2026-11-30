@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import time
@@ -32,30 +33,45 @@ MIN_LLAMA_BUILD = {"bonsai": 11556}
 #   version: 3456 (abc1234)
 #   version: b3456 (abc1234)
 #   llama.cpp version: 6688 (0e0a1b2)
-# and some builds print it on stderr. Parse the number, never the text.
-_VERSION_RE = re.compile(r"version:\s*b?(\d+)", re.IGNORECASE)
-_BUILD_RE = re.compile(r"\bb(\d{3,})\b")
+# and some builds print it on stderr. Only a recognized version line counts:
+# a bare `b12345` token anywhere in the output is not evidence, because the
+# fallback below is reached exactly when the real version line is missing.
+_VERSION_RE = re.compile(r"^\s*(?:llama\.cpp\s+)?version:\s*b?(\d+)\b",
+                         re.IGNORECASE | re.MULTILINE)
+# A build number is bounded: a 5000-digit integer is a parse error and a
+# denial of service, not a version.
+_MAX_BUILD_DIGITS = 12
+_MAX_VERSION_OUTPUT = 64 * 1024
 
-# GGUF value types we need to skip over while reading metadata.
-_U32 = 4
-_I32 = 5
-_F32 = 6
-_BOOL = 7
-_STRING = 8
-_ARRAY = 9
-_U64 = 10
-_I64 = 11
-_F64 = 12
-_FIXED = {_U32: 4, _I32: 4, _F32: 4, _BOOL: 1, _U64: 8, _I64: 8, _F64: 8}
+# GGUF value types, including the unsigned 8/16-bit widths real files use
+# (`split.no` and `split.count` are u16). Omitting 0-3 made every real model
+# fail with "unknown GGUF value type".
+_U8, _I8, _U16, _I16 = 0, 1, 2, 3
+_U32, _I32, _F32, _BOOL = 4, 5, 6, 7
+_STRING, _ARRAY = 8, 9
+_U64, _I64, _F64 = 10, 11, 12
+_FIXED = {_U8: 1, _I8: 1, _U16: 2, _I16: 2, _U32: 4, _I32: 4, _F32: 4,
+          _BOOL: 1, _U64: 8, _I64: 8, _F64: 8}
+_SUPPORTED_GGUF_VERSIONS = (2, 3)
 
 # Metadata keys and value tokens that hint at a ternary/Hadamard format.
 _MARKER_KEYS = ("ternary", "hadamard", "fwht", "ptq", "pq2", "quant")
 _MARKER_TOKENS = ("ternary", "hadamard", "fwht", "ptq1_0", "pq2_0")
 
-# Read at most this much metadata: enough for the keys we report, never the
-# whole file, so a hostile or corrupt header cannot flood the run.
-_MAX_META_BYTES = 8 * 1024 * 1024
+# A cumulative budget for the whole metadata block, plus per-value caps. A
+# real tokenizer holds 150k+ tokens, so a per-array cap of a few thousand
+# would reject every real model; the aggregate budget is what bounds the work.
+_MAX_META_BYTES = 32 * 1024 * 1024
 _MAX_KV = 4096
+_MAX_ARRAY_ELEMENTS = 10_000_000
+_MAX_STRING_BYTES = 16 * 1024 * 1024
+# Arrays of arrays are rejected outright: they multiply the work and are not
+# used by any metadata we report on.
+_MAX_DEPTH = 1
+
+# The self-test answer must be deterministic to be evidence. An old binary
+# emits plausible-looking prose, so "non-empty" proves nothing.
+_SELF_TEST_EXPECTED = "ok"
 
 
 class PreflightError(Exception):
@@ -65,31 +81,64 @@ class PreflightError(Exception):
 def parse_build(text):
     """The llama.cpp build number in `text`, or None when it cannot be proven.
 
-    Unknown, empty or garbled output yields None: the caller must then refuse,
-    never assume a new enough binary.
+    Only a recognized `version:` line counts. Unknown, empty, garbled or
+    oversized output yields None: the caller must then refuse, never assume a
+    new enough binary.
     """
-    if not text:
+    if not text or len(text) > _MAX_VERSION_OUTPUT:
         return None
-    match = _VERSION_RE.search(text)
-    if match:
-        return int(match.group(1))
-    match = _BUILD_RE.search(text)
-    if match:
-        return int(match.group(1))
+    for match in _VERSION_RE.finditer(text):
+        digits = match.group(1)
+        if len(digits) > _MAX_BUILD_DIGITS:
+            return None
+        try:
+            return int(digits)
+        except ValueError:
+            return None
     return None
+
+
+def resolve_server(binary):
+    """One absolute executable path, or None.
+
+    Resolving once and reusing the result closes the gap where a bare name
+    passes the file check against a local file but is then run through PATH,
+    so the probed binary and the executed binary could differ.
+    """
+    if not binary:
+        return None
+    path = Path(binary).expanduser()
+    if not path.is_absolute():
+        found = shutil.which(binary)
+        if not found:
+            return None
+        path = Path(found)
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+        return None
+    return str(resolved)
 
 
 def probe_version(binary, timeout=20):
     """Run `binary --version` and return its parsed build, or None.
 
-    A missing, non-executable or hanging binary is None, not a guess.
+    A missing, non-executable, failing or hanging binary is None, not a guess.
+    A non-zero exit is a refusal even when the output parses: a build that
+    cannot describe itself is not evidence.
     """
-    if not binary or not os.path.isfile(binary) or not os.access(binary, os.X_OK):
+    resolved = resolve_server(binary)
+    if not resolved:
         return None
     try:
-        result = subprocess.run([binary, "--version"], text=True,
-                                capture_output=True, timeout=timeout)
-    except (OSError, subprocess.SubprocessError):
+        result = subprocess.run([resolved, "--version"], text=True,
+                                capture_output=True, timeout=timeout,
+                                errors="replace")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if result.returncode != 0:
         return None
     return parse_build((result.stdout or "") + (result.stderr or ""))
 
@@ -98,7 +147,10 @@ def require_build(group, build):
     """Raise unless `build` is proven to meet the group's minimum.
 
     An unknown build (None) is a refusal for a gated group: compatibility must
-    be proven, not assumed from a filename.
+    be proven, not assumed from a filename. A proven-too-old build is also a
+    refusal with no override: `--self-test` is only for an unverifiable
+    version, because an old binary's plausible-looking output is exactly what
+    this gate exists to catch.
     """
     minimum = MIN_LLAMA_BUILD.get(group)
     if minimum is None:
@@ -106,44 +158,67 @@ def require_build(group, build):
     if build is None:
         raise PreflightError(
             f"{group} needs llama.cpp b{minimum}+ but the installed "
-            f"llama-server version could not be determined; pass --server with a "
-            f"build that reports 'version: b{minimum}+', or use --self-test to "
-            f"prove the model loads and answers")
+            f"llama-server version could not be determined; pass --server with "
+            f"a build that reports 'version: b{minimum}+', or use --self-test "
+            f"to prove this unverifiable binary handles the model")
     if build < minimum:
         raise PreflightError(
             f"{group} needs llama.cpp b{minimum}+ (Hadamard/FWHT support) but "
             f"the installed llama-server is b{build}; build upstream llama.cpp "
-            f"b{minimum}+ or use --self-test to prove this binary handles the "
-            f"model")
+            f"b{minimum}+. --self-test cannot override a proven-too-old build")
 
 
-def _read_string(stream):
-    raw = stream.read(8)
-    if len(raw) != 8:
-        raise ValueError("truncated string length")
-    length = int.from_bytes(raw, "little")
-    if length > _MAX_META_BYTES:
-        raise ValueError("string too long")
-    data = stream.read(length)
-    if len(data) != length:
-        raise ValueError("truncated string")
-    return data.decode("utf-8", "replace")
+class _Budget:
+    """A cumulative byte and element budget for one metadata block."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.used = 0
+
+    def spend(self, amount):
+        self.used += amount
+        if self.used > self.limit:
+            raise ValueError("GGUF metadata exceeds the size budget")
 
 
-def _skip_value(stream, value_type):
+def _read_exact(stream, count):
+    data = stream.read(count)
+    if len(data) != count:
+        raise ValueError("truncated GGUF header")
+    return data
+
+
+def _read_string(stream, budget):
+    length = int.from_bytes(_read_exact(stream, 8), "little")
+    if length > _MAX_STRING_BYTES:
+        raise ValueError("GGUF string too long")
+    budget.spend(length)
+    return _read_exact(stream, length).decode("utf-8", "replace")
+
+
+def _skip_value(stream, value_type, budget, depth):
     if value_type in _FIXED:
-        stream.read(_FIXED[value_type])
+        budget.spend(_FIXED[value_type])
+        _read_exact(stream, _FIXED[value_type])
         return
     if value_type == _STRING:
-        _read_string(stream)
+        _read_string(stream, budget)
         return
     if value_type == _ARRAY:
-        element = int.from_bytes(stream.read(4), "little")
-        count = int.from_bytes(stream.read(8), "little")
-        if count > _MAX_KV:
-            raise ValueError("array too long")
+        if depth >= _MAX_DEPTH:
+            raise ValueError("nested GGUF arrays are not supported")
+        element = int.from_bytes(_read_exact(stream, 4), "little")
+        count = int.from_bytes(_read_exact(stream, 8), "little")
+        if count > _MAX_ARRAY_ELEMENTS:
+            raise ValueError("GGUF array too long")
+        budget.spend(count)
+        # A string array is the common case (tokenizer tokens): each element
+        # is a length-prefixed string, not a fixed-width value.
         for _ in range(count):
-            _skip_value(stream, element)
+            if element == _STRING:
+                _read_string(stream, budget)
+            else:
+                _skip_value(stream, element, budget, depth + 1)
         return
     raise ValueError(f"unknown GGUF value type {value_type}")
 
@@ -152,34 +227,37 @@ def read_gguf_metadata(path):
     """The interesting GGUF metadata of `path`, or raise ValueError.
 
     Returns {"version", "keys": {name: text}, "markers": sorted tokens}. Only
-    scalar string/number values are kept, and only the keys we report on, so
-    the result stays small and printable. A malformed header raises: the
-    caller turns that into a refusal, never a warning.
+    scalar values under the keys we report on are kept, so the result stays
+    small and printable. A malformed, truncated or oversized header raises:
+    the caller turns that into a refusal, never a warning.
     """
+    budget = _Budget(_MAX_META_BYTES)
     with open(path, "rb") as stream:
-        if stream.read(4) != b"GGUF":
+        if _read_exact(stream, 4) != b"GGUF":
             raise ValueError("not a GGUF file")
-        version = int.from_bytes(stream.read(4), "little")
-        stream.read(8)  # tensor count
-        kv_count = int.from_bytes(stream.read(8), "little")
+        version = int.from_bytes(_read_exact(stream, 4), "little")
+        if version not in _SUPPORTED_GGUF_VERSIONS:
+            raise ValueError(f"unsupported GGUF version {version}")
+        _read_exact(stream, 8)  # tensor count
+        kv_count = int.from_bytes(_read_exact(stream, 8), "little")
         if kv_count > _MAX_KV:
-            raise ValueError("too many metadata entries")
+            raise ValueError("too many GGUF metadata entries")
         keys = {}
         for _ in range(kv_count):
-            key = _read_string(stream)
-            value_type = int.from_bytes(stream.read(4), "little")
+            key = _read_string(stream, budget)
+            value_type = int.from_bytes(_read_exact(stream, 4), "little")
+            lowered = key.lower()
+            interesting = any(token in lowered for token in _MARKER_KEYS)
             if value_type == _STRING:
-                value = _read_string(stream)
+                value = _read_string(stream, budget)
             elif value_type in _FIXED:
                 width = _FIXED[value_type]
-                value = int.from_bytes(stream.read(width), "little")
-            elif value_type == _F32:
-                value = int.from_bytes(stream.read(4), "little")
+                budget.spend(width)
+                value = int.from_bytes(_read_exact(stream, width), "little")
             else:
-                _skip_value(stream, value_type)
+                _skip_value(stream, value_type, budget, 0)
                 continue
-            lowered = key.lower()
-            if any(token in lowered for token in _MARKER_KEYS):
+            if interesting:
                 keys[key] = str(value)
     markers = set()
     for key, value in keys.items():
@@ -218,25 +296,64 @@ def _free_port():
         return sock.getsockname()[1]
 
 
-def self_test(binary, model, group, timeout=180):
-    """Serve the model briefly on loopback and require a non-garbage answer.
+# A loopback request must never go through a proxy: with http_proxy set,
+# urllib would otherwise send the request (and the answer) elsewhere.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    This is the isolated capability test for a runtime whose version cannot be
-    proven. It starts the binary on an ephemeral loopback port, sends one short
-    completion, and stops it. It never touches :8080 or any running service.
+
+def _stop_process(process):
+    """Terminate the whole process group, then reap it.
+
+    `--server` may be a wrapper script, so signalling only the direct child
+    can leave the real server holding the port and GPU memory. The group is
+    killed, waited on, and killed again if it will not die.
+    """
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+    except (OSError, ProcessLookupError):
+        pass
+    try:
+        process.wait(timeout=15)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+    except (OSError, ProcessLookupError):
+        pass
+    try:
+        process.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def self_test(binary, model, group, extra_args=(), timeout=180):
+    """Serve the model briefly on loopback and require a known answer.
+
+    This is the capability test for a runtime whose version cannot be proven.
+    It starts the binary on an ephemeral loopback port in its own process
+    group, sends one short deterministic completion, and stops the group. It
+    never touches :8080 or any running service.
+
+    `extra_args` must carry the same backend and flags as the real launch: the
+    Hadamard path can differ between CPU and Vulkan, so a pass on one says
+    little about the other.
 
     Returns a short report line. Raises PreflightError on any failure, so a
-    binary that emits plausible-looking garbage still fails closed when the
-    answer is empty or the server never becomes ready.
+    binary that emits plausible-looking prose still fails closed.
     """
-    if not binary or not os.path.isfile(binary):
+    resolved = resolve_server(binary)
+    if not resolved:
         raise PreflightError(f"no llama-server to self-test: {binary!r}")
     port = _free_port()
-    cmd = [binary, "-m", str(model), "--host", "127.0.0.1", "--port", str(port),
-           "-c", "512", "-n", "16", "--alias", "k11-self-test"]
+    cmd = [resolved, "-m", str(model), "--host", "127.0.0.1", "--port", str(port),
+           "-c", "512", "-n", "16", "--alias", "k11-self-test", *extra_args]
     try:
         process = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL)
+                                   stderr=subprocess.DEVNULL,
+                                   start_new_session=True)
     except OSError as exc:
         raise PreflightError(f"cannot start llama-server for the self-test: {exc}") from exc
     try:
@@ -256,11 +373,20 @@ def self_test(binary, model, group, timeout=180):
                     f"llama-server exited with {process.returncode} during the "
                     f"self-test; the binary cannot run {group}")
             try:
-                with urllib.request.urlopen(request, timeout=10) as response:
-                    body = json.loads(response.read().decode("utf-8"))
+                with _OPENER.open(request, timeout=10) as response:
+                    body = json.loads(response.read(_MAX_VERSION_OUTPUT).decode("utf-8"))
                 text = (body.get("choices") or [{}])[0].get("message", {}).get("content", "")
                 if isinstance(text, str) and text.strip():
-                    return f"{group}: self-test answered {text.strip()[:40]!r}"
+                    answer = text.strip().rstrip(".").lower()
+                    if answer == _SELF_TEST_EXPECTED:
+                        return f"{group}: self-test answered {text.strip()[:40]!r}"
+                    # A confident but wrong answer is the failure mode this
+                    # test exists for: an incompatible runtime answering
+                    # fluently. Refuse instead of accepting any non-empty text.
+                    raise PreflightError(
+                        f"self-test for {group} answered {text.strip()[:40]!r}, "
+                        f"not the expected {_SELF_TEST_EXPECTED!r}; the model or "
+                        f"runtime is not usable")
                 last = "empty answer"
             except (urllib.error.URLError, OSError, ValueError, IndexError) as exc:
                 last = str(exc)
@@ -269,11 +395,7 @@ def self_test(binary, model, group, timeout=180):
             f"self-test for {group} did not produce an answer in {timeout}s "
             f"({last}); the model or runtime is not usable")
     finally:
-        process.terminate()
-        try:
-            process.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            process.kill()
+        _stop_process(process)
 
 
 def vulkan_device():
