@@ -4,7 +4,9 @@
 Schema: edge-llm-artifacts/1 (scripts/usb-build/artifacts.json).
 
 Subcommands:
-  validate            Check schema, allowed values and path safety. A bundle
+  validate            Check schema, allowed values and path safety, including
+                      the optional top-level `candidates` research array (which
+                      is never on the kit and never enters a total). A bundle
                       directory belongs to one artifact: two artifacts must
                       not place their file in the same directory, because its
                       single SHA256SUMS would have to match two
@@ -16,7 +18,9 @@ Subcommands:
                       An existing but unreadable or invalid manifest fails
                       closed (nonzero, empty stdout) and never falls back.
   plan                Deduped byte totals per architecture and per pack, plus
-                      null/unlocked items and license-review-pending items.
+                      null/unlocked items and license-review-pending items, and
+                      a trailing list of research candidates (not on kit,
+                      excluded from all totals).
   verify-kit <kit>    Read-only verification of a prepared kit tree.
                       --full-hash also hashes each present file.
   inventory <kit>     Print a Markdown inventory of the kit to stdout: kit
@@ -39,6 +43,7 @@ import pathlib
 import re
 import stat
 import sys
+import urllib.parse
 
 SCHEMA = "edge-llm-artifacts/1"
 PACKS = ("core", "optional", "research")
@@ -53,6 +58,19 @@ SECRET_FILE = re.compile(r"(?i)(\.env$|\.pem$|id_rsa|secret|credential|\.key$)")
 # Everything a reader of the legacy tsv rows can take for the end of a column
 # or a row: the C0 and C1 control characters and the Unicode line separators.
 CONTROL_CHAR = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029|]")
+# Research candidates: the optional top-level "candidates" array. They are not
+# on the kit and never enter any total. These enums and the forbidden-key list
+# keep a candidate from looking like a present artifact.
+CANDIDATE_ROLES = ("llm", "stt", "vad", "translation", "summarization")
+CANDIDATE_HOSTS = ("huggingface", "github")
+CANDIDATE_TARGETS = ("pi5-4gb", "nuc-n95", "k11")
+CANDIDATE_STATUSES = ("candidate", "research-only")
+EVIDENCE_KINDS = ("upstream-metadata", "publisher-claim", "independent-measurement",
+                  "laptop-measurement", "target-measurement", "estimate")
+# Keys that would make a candidate look present on the kit or in a pack.
+CANDIDATE_FORBIDDEN_KEYS = ("kit_path", "bundle_files", "pack", "profiles",
+                            "standalone_load", "dependencies", "fallback")
+DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 class ManifestError(Exception):
@@ -177,6 +195,158 @@ def _uncovered_arches(art, target):
 def _require(cond, where):
     if not cond:
         _fail(f"{where}: invalid value")
+
+
+def _check_candidate_evidence_ref(value, where):
+    """A candidate evidence ref: an http(s) URL or a safe repo-relative path.
+
+    A URL is kept as written (control characters are already rejected); any
+    other value is a repo path and must be relative and safe, exactly like an
+    artifact evidence ref.
+    """
+    if not isinstance(value, str) or not value:
+        _fail(f"{where}: expected a non-empty evidence ref")
+    _check_no_control(value, where)
+    _check_encodable(value, where)
+    if value.startswith("http://") or value.startswith("https://"):
+        if any(ch.isspace() for ch in value):
+            _fail(f"{where}: whitespace is not allowed in an evidence URL: {value!r}")
+        # A URL with no host ("https://") is not an evidence reference: there is
+        # nothing to resolve. Parse it and require a non-empty valid host.
+        try:
+            host = urllib.parse.urlparse(value).hostname
+        except ValueError:
+            _fail(f"{where}: invalid evidence URL: {value!r}")
+        if not host:
+            _fail(f"{where}: evidence URL must have a non-empty host: {value!r}")
+        return value
+    return _check_relpath(value, where)
+
+
+def validate_candidates(data, artifacts):
+    """Validate the optional top-level candidates array. Raises ManifestError.
+
+    Candidates are research entries that are not on the kit and never enter a
+    total. They must never look present: the kit/pack fields are forbidden, the
+    lock fields must be present and null, and an id may not collide with an
+    artifact or another candidate. A candidate's fallback_artifact names an
+    artifact and its complements names another candidate.
+    """
+    cand_list = data.get("candidates")
+    if cand_list is None:
+        return
+    _require(isinstance(cand_list, list), "candidates: must be a list when present")
+    artifact_ids = {art["id"] for art in artifacts}
+    seen_ids = set()
+    by_id = {}
+    for idx, cand in enumerate(cand_list):
+        where = f"candidates[{idx}]"
+        _require(isinstance(cand, dict), f"{where}: must be an object")
+        cid = cand.get("id")
+        _require(isinstance(cid, str) and re.match(r"^[a-z0-9][a-z0-9-]*$", cid or ""),
+                 f"{where}.id: invalid id {cid!r}")
+        _check_no_control(cid, f"{where}.id")
+        _require(cid not in artifact_ids,
+                 f"{where}.id: duplicate id {cid!r} already used by an artifact")
+        _require(cid not in seen_ids, f"{where}.id: duplicate candidate id {cid!r}")
+        seen_ids.add(cid)
+        by_id[cid] = cand
+        _require(isinstance(cand.get("repo"), str) and cand.get("repo"),
+                 f"{where}.repo: must be a non-empty string")
+        _check_relpath(cand["repo"], f"{where}.repo")
+        # base_repo is an optional pointer at the upstream project this entry
+        # was derived from; it is a repo path, never a kit location.
+        if cand.get("base_repo") is not None:
+            _require(isinstance(cand["base_repo"], str) and cand["base_repo"],
+                     f"{where}.base_repo: must be a non-empty string")
+            _check_relpath(cand["base_repo"], f"{where}.base_repo")
+        _require(cand.get("role") in CANDIDATE_ROLES,
+                 f"{where}.role: must be one of {CANDIDATE_ROLES}")
+        _require(cand.get("host") in CANDIDATE_HOSTS,
+                 f"{where}.host: must be one of {CANDIDATE_HOSTS}")
+        targets = cand.get("targets")
+        _require(isinstance(targets, list) and targets
+                 and all(t in CANDIDATE_TARGETS for t in targets),
+                 f"{where}.targets: must be a non-empty subset of {CANDIDATE_TARGETS}")
+        _require(cand.get("status") in CANDIDATE_STATUSES,
+                 f"{where}.status: must be one of {CANDIDATE_STATUSES}")
+        _require(cand.get("proposed_pack") in PACKS,
+                 f"{where}.proposed_pack: must be one of {PACKS}")
+        for key in CANDIDATE_FORBIDDEN_KEYS:
+            _require(key not in cand,
+                     f"{where}: forbidden key {key!r} is not allowed on a candidate")
+        # The lock fields stay unrecorded until a fetch: present and null.
+        for field in ("revision", "sha256", "bytes"):
+            _require(field in cand, f"{where}.{field}: must be present and null")
+            _require(cand[field] is None, f"{where}.{field}: must be null on a candidate")
+        license_ = cand.get("license")
+        _require(isinstance(license_, dict), f"{where}.license: must be an object")
+        _require(isinstance(license_.get("id"), str) and license_["id"],
+                 f"{where}.license.id: must be a non-empty string")
+        # plan prints the license id in a trailing row; a newline in it would
+        # forge an extra output line. Reject control characters up front.
+        _check_no_control(license_["id"], f"{where}.license.id")
+        _check_encodable(license_["id"], f"{where}.license.id")
+        _require(license_.get("review") in ("verified", "pending"),
+                 f"{where}.license.review: must be 'verified' or 'pending'")
+        _require(isinstance(license_.get("attribution_required"), bool),
+                 f"{where}.license.attribution_required: must be a JSON true or false")
+        files = cand.get("files")
+        _require(isinstance(files, list), f"{where}.files: must be a list")
+        seen_files = set()
+        for f_idx, fname in enumerate(files):
+            _check_bare_filename(fname, f"{where}.files[{f_idx}]")
+            _require(fname not in seen_files,
+                     f"{where}.files: duplicate filename {fname!r}")
+            seen_files.add(fname)
+        evidence = cand.get("evidence")
+        _require(isinstance(evidence, list), f"{where}.evidence: must be a list")
+        for e_idx, ev in enumerate(evidence):
+            _require(isinstance(ev, dict) and isinstance(ev.get("kind"), str)
+                     and isinstance(ev.get("ref"), str),
+                     f"{where}.evidence[{e_idx}]: needs string kind and ref")
+            _require(ev["kind"] in EVIDENCE_KINDS,
+                     f"{where}.evidence[{e_idx}].kind: must be one of {EVIDENCE_KINDS}")
+            _check_candidate_evidence_ref(ev["ref"], f"{where}.evidence[{e_idx}].ref")
+        fb = cand.get("fallback_artifact")
+        _require(isinstance(fb, str) and fb,
+                 f"{where}.fallback_artifact: must be a non-empty artifact id")
+        _require(fb in artifact_ids,
+                 f"{where}.fallback_artifact: {fb!r} is not a known artifact id")
+        comp = cand.get("complements")
+        _require(isinstance(comp, str) and comp,
+                 f"{where}.complements: must be a non-empty candidate id")
+        # upstream_snapshot records what was seen upstream; it is not a lock.
+        if cand.get("upstream_snapshot") is not None:
+            snap = cand["upstream_snapshot"]
+            _require(isinstance(snap, dict), f"{where}.upstream_snapshot: must be an object")
+            rev = snap.get("revision")
+            _require(isinstance(rev, str) and re.fullmatch(r"[0-9a-f]{7,64}", rev),
+                     f"{where}.upstream_snapshot.revision: must be a hex revision")
+            observed = snap.get("observed")
+            _require(isinstance(observed, str) and DATE_RE.fullmatch(observed),
+                     f"{where}.upstream_snapshot.observed: must be YYYY-MM-DD")
+            try:
+                datetime.datetime.strptime(observed, "%Y-%m-%d")
+            except ValueError:
+                _fail(f"{where}.upstream_snapshot.observed: invalid date {observed!r}")
+            size = snap.get("used_storage_bytes")
+            _require(isinstance(size, int) and not isinstance(size, bool) and size >= 0,
+                     f"{where}.upstream_snapshot.used_storage_bytes: "
+                     f"must be a non-negative integer")
+
+    # complements must name another candidate, never the candidate itself.
+    for cid, cand in by_id.items():
+        comp = cand["complements"]
+        _require(comp != cid, f"{cid}: a candidate cannot complement itself")
+        _require(comp in by_id,
+                 f"{cid}: complements {comp!r} is not a known candidate id")
+
+
+def candidates(data):
+    """The optional top-level candidates list, or [] when it is absent."""
+    result = data.get("candidates")
+    return result if isinstance(result, list) else []
 
 
 def validate_manifest(data):
@@ -393,6 +563,8 @@ def validate_manifest(data):
                  "profiles: top-level list must be a list of non-empty strings")
         if sorted(top) != sorted(declared):
             _fail("profiles: top-level profile list disagrees with artifact profiles")
+    # A broken candidate fails every command, exactly like a broken artifact.
+    validate_candidates(data, artifacts)
     return artifacts
 
 
@@ -476,6 +648,7 @@ def cmd_validate(args):
     data = load_manifest(args.manifest)
     artifacts = validate_manifest(data)
     print(f"OK {SCHEMA}: {len(artifacts)} artifacts")
+    print(f"candidates: {len(candidates(data))} research entries (not on kit)")
     return 0
 
 
@@ -529,6 +702,15 @@ def cmd_plan(args):
     for aid in pending:
         art = next(a for a in artifacts if a["id"] == aid)
         print(f"  {aid}: {art['license']['id']} review={art['license']['review']}")
+    # Research candidates are listed last and never enter any total above.
+    cands = candidates(data)
+    print("research candidates (not on kit, excluded from all totals)")
+    print(f"  {len(cands)} candidates")
+    for cand in cands:
+        print(f"  {cand['id']}: {cand['role']}/{cand['host']} "
+              f"targets={','.join(cand['targets'])} pack={cand['proposed_pack']} "
+              f"status={cand['status']} license={cand['license']['id']} "
+              f"review={cand['license']['review']}")
     return 0
 
 

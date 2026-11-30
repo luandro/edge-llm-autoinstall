@@ -1712,5 +1712,340 @@ class TestConsumerEntryPoints(unittest.TestCase):
                          "a stubbed command ran despite the invalid manifest")
 
 
+class TestCandidates(unittest.TestCase):
+    """The optional top-level candidates array.
+
+    Proves the calneymgp entry matches the verified metadata, that candidates
+    change nothing on the kit side (tsv, v2-rows, inventory byte-identical; plan
+    prefix unchanged; verify-kit exits 0 with no candidate MISSING), that every
+    malformed candidate is rejected, and that a manifest without candidates
+    still validates.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "kit with space"
+        self.kit = self.root / "edge-llm-usb"
+        self.data = load()
+        # A clean fixture kit so verify-kit exits 0 and inventory runs. Built
+        # from the artifacts only; candidates have no kit_path and are ignored.
+        for art in self.data["artifacts"]:
+            for arch in art["architectures"]:
+                kit_path = art["kit_path"].replace("{arch}", arch)
+                bundle = self.kit / Path(kit_path).parent
+                bundle.mkdir(parents=True, exist_ok=True)
+                model = bundle / art["filename"]
+                model.write_bytes(b"fixture-" + art["id"].encode())
+                art["sha256"] = hashlib.sha256(model.read_bytes()).hexdigest()
+                art["bytes"] = model.stat().st_size
+                for extra in art["bundle_files"]:
+                    if extra != art["filename"]:
+                        (bundle / extra).write_bytes(b"bin")
+                lines = [f"{hashlib.sha256((bundle / name).read_bytes()).hexdigest()} "
+                         f" {name}" for name in art["bundle_files"]]
+                (bundle / "SHA256SUMS").write_text("\n".join(lines) + "\n",
+                                                   encoding="utf-8")
+        (self.kit / ".portable-complete").write_text(
+            "0123456789abcdef0123456789abcdef01234567\n", encoding="utf-8")
+        self.dir_with = Path(self.tmp.name) / "with"
+        self.dir_without = Path(self.tmp.name) / "without"
+        self.dir_with.mkdir()
+        self.dir_without.mkdir()
+        self.with_c = write_manifest(self.dir_with, self.data)
+        without = json.loads(json.dumps(self.data))
+        without.pop("candidates", None)
+        self.without_c = write_manifest(self.dir_without, without)
+
+    def _reject(self, mutate, needle):
+        data = json.loads(json.dumps(self.data))
+        mutate(data)
+        path = write_manifest(self.tmp.name, data)
+        code, out, err = run_cli("validate", "--manifest", str(path))
+        self.assertNotEqual(code, 0, f"expected rejection for {needle}")
+        self.assertEqual(out, "")
+        self.assertIn(needle.lower(), err.lower())
+
+    def _cand(self, data, idx=0):
+        return data["candidates"][idx]
+
+    def test_calneymgp_entry_is_exact(self):
+        cands = usb_manifest.candidates(self.data)
+        self.assertEqual(len(cands), 8)
+        cal = next(c for c in cands
+                   if c["id"] == "parakeet-tdt-ptbr-tagarela-int8-calneymgp")
+        self.assertEqual(
+            cal["repo"], "calneymgp/parakeet-tdt-0.6b-v3-ptBR-TAGARELA-onnx-int8")
+        self.assertEqual(cal["role"], "stt")
+        self.assertEqual(cal["host"], "huggingface")
+        self.assertEqual(cal["targets"], ["pi5-4gb", "nuc-n95", "k11"])
+        self.assertEqual(cal["status"], "candidate")
+        self.assertEqual(cal["proposed_pack"], "optional")
+        self.assertEqual(cal["license"], {"id": "cc-by-4.0", "review": "pending",
+                                          "attribution_required": True})
+        self.assertEqual(cal["files"], ["config.json", "encoder-model.int8.onnx",
+                                        "decoder_joint-model.int8.onnx", "nemo128.onnx",
+                                        "vocab.txt", "README.md"])
+        self.assertIsNone(cal["revision"])
+        self.assertIsNone(cal["sha256"])
+        self.assertIsNone(cal["bytes"])
+        self.assertEqual(cal["fallback_artifact"], "whisper-base")
+        self.assertEqual(cal["complements"], "parakeet-tdt-ptbr-30s-int8")
+        self.assertEqual(cal["upstream_snapshot"], {
+            "revision": "7d84392553633a8e5bdca7eccb5ae25467e9572f",
+            "observed": "2026-11-30", "lastModified": "2026-05-04",
+            "used_storage_bytes": 933479028})
+        self.assertEqual(cal["model_type"], "nemo-conformer-tdt")
+        url = "https://huggingface.co/calneymgp/parakeet-tdt-0.6b-v3-ptBR-TAGARELA-onnx-int8"
+        self.assertEqual([e["kind"] for e in cal["evidence"]],
+                         ["upstream-metadata", "publisher-claim"])
+        for ev in cal["evidence"]:
+            self.assertEqual(ev["ref"], url)
+        # Every candidate records the full required key set.
+        required = ("id", "repo", "role", "host", "targets", "status",
+                    "proposed_pack", "license", "files", "revision", "sha256",
+                    "bytes", "evidence", "fallback_artifact", "complements")
+        for cand in cands:
+            for key in required:
+                self.assertIn(key, cand, f"{cand['id']} missing {key}")
+
+    def test_tsv_v2rows_inventory_byte_identical(self):
+        for cmd in ("tsv", "v2-rows"):
+            with self.subTest(cmd=cmd):
+                code_a, out_a, err_a = run_cli(cmd, "--manifest", str(self.with_c))
+                code_b, out_b, err_b = run_cli(cmd, "--manifest", str(self.without_c))
+                self.assertEqual(code_a, 0, err_a)
+                self.assertEqual(code_b, 0, err_b)
+                self.assertEqual(out_a, out_b)
+                # No candidate id and no candidate-only repo leaks into the
+                # catalog (whisper.cpp is shared with the whisper-base artifact,
+                # so only the unique calneymgp repo is asserted absent).
+                for cand in usb_manifest.candidates(self.data):
+                    self.assertNotIn(cand["id"], out_a)
+                self.assertNotIn(
+                    "calneymgp/parakeet-tdt-0.6b-v3-ptBR-TAGARELA-onnx-int8", out_a)
+        code_a, out_a, err_a = run_cli("inventory", str(self.kit), "--manifest",
+                                       str(self.with_c), "--date", "2026-11-29")
+        code_b, out_b, err_b = run_cli("inventory", str(self.kit), "--manifest",
+                                       str(self.without_c), "--date", "2026-11-29")
+        self.assertEqual(code_a, 0, err_a)
+        self.assertEqual(code_b, 0, err_b)
+        self.assertEqual(out_a, out_b)
+
+    def test_plan_prefix_unchanged(self):
+        code_a, out_a, err_a = run_cli("plan", "--manifest", str(self.with_c))
+        code_b, out_b, err_b = run_cli("plan", "--manifest", str(self.without_c))
+        self.assertEqual(code_a, 0, err_a)
+        self.assertEqual(code_b, 0, err_b)
+        lines_a = out_a.splitlines()
+        lines_b = out_b.splitlines()
+        header = "research candidates (not on kit, excluded from all totals)"
+        self.assertIn(header, lines_a)
+        self.assertIn(header, lines_b)
+        idx_a = lines_a.index(header)
+        idx_b = lines_b.index(header)
+        # Everything before the new section (the schema line and every total)
+        # is byte-identical with and without candidates; only the trailing
+        # section differs (8 candidates vs 0).
+        self.assertEqual(lines_a[:idx_a], lines_b[:idx_b])
+        self.assertEqual(lines_a[idx_a + 1], "  8 candidates")
+        self.assertEqual(lines_b[idx_b + 1], "  0 candidates")
+        self.assertEqual(len(lines_a), idx_a + 2 + 8)
+
+    def test_verify_kit_exit_zero_with_no_candidate_missing(self):
+        code, out, err = run_cli("verify-kit", str(self.kit), "--manifest",
+                                 str(self.with_c))
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("MISSING", out)
+        for cand in usb_manifest.candidates(self.data):
+            self.assertNotIn(cand["id"], out)
+
+    def test_non_null_lock_field_rejected(self):
+        self._reject(lambda d: self._cand(d).__setitem__("sha256", "a" * 64),
+                     "must be null")
+
+    def test_missing_lock_field_rejected(self):
+        self._reject(lambda d: self._cand(d).pop("bytes"), "must be present and null")
+
+    def test_forbidden_key_rejected(self):
+        self._reject(lambda d: self._cand(d).__setitem__("kit_path", "x/y"),
+                     "forbidden key")
+
+    def test_duplicate_id_with_artifact_rejected(self):
+        self._reject(lambda d: self._cand(d).__setitem__("id", "whisper-base"),
+                     "duplicate id")
+
+    def test_duplicate_id_within_candidates_rejected(self):
+        def mutate(d):
+            d["candidates"][1]["id"] = d["candidates"][0]["id"]
+        self._reject(mutate, "duplicate candidate id")
+
+    def test_bad_enums_rejected(self):
+        for field, value, needle in (
+                ("status", "bogus", "status"),
+                ("role", "bogus", "role"),
+                ("host", "bogus", "host"),
+                ("targets", ["bogus"], "targets"),
+                ("proposed_pack", "bogus", "proposed_pack")):
+            with self.subTest(field=field):
+                self._reject(lambda d, f=field, v=value: self._cand(d).__setitem__(f, v),
+                             needle)
+
+    def test_bad_evidence_kind_rejected(self):
+        self._reject(
+            lambda d: d["candidates"][0]["evidence"][0].__setitem__("kind", "bogus"),
+            "kind")
+
+    def test_file_with_separator_rejected(self):
+        self._reject(lambda d: self._cand(d).__setitem__("files", ["a/b"]), "separators")
+
+    def test_file_dotdot_rejected(self):
+        self._reject(lambda d: self._cand(d).__setitem__("files", [".."]), "filename")
+
+    def test_file_with_brace_rejected(self):
+        self._reject(lambda d: self._cand(d).__setitem__("files", ["a{b}"]), "braces")
+
+    def test_duplicate_file_rejected(self):
+        self._reject(
+            lambda d: self._cand(d).__setitem__("files", ["config.json", "config.json"]),
+            "duplicate filename")
+
+    def test_unknown_fallback_rejected(self):
+        self._reject(lambda d: self._cand(d).__setitem__("fallback_artifact", "nope"),
+                     "fallback_artifact")
+
+    def test_unknown_complements_rejected(self):
+        self._reject(lambda d: self._cand(d).__setitem__("complements", "nope"),
+                     "complements")
+
+    def test_self_complement_rejected(self):
+        self._reject(
+            lambda d: self._cand(d).__setitem__("complements", d["candidates"][0]["id"]),
+            "complement itself")
+
+    def test_artifact_dependency_naming_a_candidate_rejected(self):
+        def mutate(d):
+            adapter = next(a for a in d["artifacts"]
+                           if a["id"] == "lfm3-hermes-lora-f16")
+            adapter["dependencies"] = ["whisper-small-q5"]
+        self._reject(mutate, "not a known artifact")
+
+    def test_candidates_not_a_list_rejected(self):
+        self._reject(lambda d: d.__setitem__("candidates", {}), "must be a list")
+
+    def test_secret_like_key_rejected(self):
+        self._reject(lambda d: self._cand(d).__setitem__("tokenizer_files", []),
+                     "secret")
+
+    def test_non_hex_snapshot_revision_rejected(self):
+        self._reject(
+            lambda d: d["candidates"][0]["upstream_snapshot"].__setitem__("revision", "xyz"),
+            "hex revision")
+
+    def test_absolute_evidence_ref_rejected(self):
+        self._reject(
+            lambda d: d["candidates"][0]["evidence"][0].__setitem__("ref", "/etc/passwd"),
+            "absolute")
+
+    def test_bad_observed_date_rejected(self):
+        self._reject(
+            lambda d: d["candidates"][0]["upstream_snapshot"].__setitem__("observed", "2026-13-40"),
+            "invalid date")
+        self._reject(
+            lambda d: d["candidates"][0]["upstream_snapshot"].__setitem__("observed", "not-a-date"),
+            "YYYY-MM-DD")
+
+    def test_backward_compatible_without_candidates(self):
+        without = json.loads(json.dumps(self.data))
+        without.pop("candidates", None)
+        path = write_manifest(self.tmp.name, without)
+        code, out, err = run_cli("validate", "--manifest", str(path))
+        self.assertEqual(code, 0, err)
+        self.assertIn("candidates: 0 research entries", out)
+
+    def test_evidence_refs_exist(self):
+        # A non-URL evidence ref is a repo path and must resolve in the tree.
+        for cand in usb_manifest.candidates(self.data):
+            for ev in cand["evidence"]:
+                ref = ev["ref"]
+                if ref.startswith("http://") or ref.startswith("https://"):
+                    continue
+                self.assertTrue((REPO / ref).exists(),
+                                f"{cand['id']}: missing evidence path {ref!r}")
+
+    def test_evidence_url_without_host_rejected(self):
+        # "https://" has no host: there is nothing to resolve, so it is not an
+        # evidence reference. It used to be accepted verbatim.
+        for ref in ("https://", "http://"):
+            with self.subTest(ref=ref):
+                self._reject(
+                    lambda d, r=ref: d["candidates"][0]["evidence"][0].__setitem__("ref", r),
+                    "host")
+
+    def test_license_id_with_control_char_rejected(self):
+        # plan prints the candidate license id in a trailing row; a newline in
+        # it forged an extra output line. Control characters are rejected now.
+        self._reject(
+            lambda d: self._cand(d)["license"].__setitem__("id", "mit\n  forged candidate"),
+            "control characters")
+
+    def test_promotion_with_stale_complements_rejected_then_updated_validates(self):
+        # Promoting the calneymgp candidate into artifacts leaves the 30s
+        # candidate's `complements` naming an id that is no longer a candidate.
+        # Validation must reject that stale reference; retargeting it to a
+        # remaining candidate must validate. Validation itself is not weakened.
+        promoted_id = "parakeet-tdt-ptbr-tagarela-int8-calneymgp"
+
+        def promoted_data():
+            data = json.loads(json.dumps(self.data))
+            cal = next(c for c in data["candidates"] if c["id"] == promoted_id)
+            data["candidates"] = [c for c in data["candidates"] if c["id"] != promoted_id]
+            data["artifacts"].append({
+                "id": promoted_id,
+                "repo": cal["repo"],
+                "filename": "nemo128.onnx",
+                "revision": cal["upstream_snapshot"]["revision"],
+                "sha256": "a" * 64,
+                "bytes": 933479028,
+                "architectures": ["aarch64", "x86_64"],
+                "profiles": ["calneymgp"],
+                "kit_path": "portable/{arch}/stt/nemo128.onnx/nemo128.onnx",
+                "bundle_files": ["nemo128.onnx"],
+                "pack": "optional",
+                "status": "locked",
+                "fallback": None,
+                "license": {"id": "cc-by-4.0", "review": "pending"},
+                "evidence": [{"kind": "upstream-metadata",
+                              "ref": "docs/PT_BR_RESEARCH_CANDIDATES.md"}],
+                "dependencies": [],
+                "standalone_load": True,
+            })
+            data["profiles"].append("calneymgp")
+            return data
+
+        # Stale: the 30s candidate still complements the promoted id.
+        stale = promoted_data()
+        path = write_manifest(self.tmp.name, stale)
+        code, out, err = run_cli("validate", "--manifest", str(path))
+        self.assertNotEqual(code, 0, out + err)
+        self.assertEqual(out, "")
+        self.assertIn("complements", err.lower())
+        self.assertIn("not a known candidate", err.lower())
+        # The same stale manifest also fails v2-rows closed (no fallback).
+        code, out, err = run_cli("v2-rows", "--manifest", str(path))
+        self.assertNotEqual(code, 0, out + err)
+        self.assertEqual(out, "")
+
+        # Updated: retarget the 30s candidate's complements at a remaining one.
+        updated = promoted_data()
+        thirty = next(c for c in updated["candidates"]
+                      if c["id"] == "parakeet-tdt-ptbr-30s-int8")
+        thirty["complements"] = "whisper-small-q5"
+        path = write_manifest(self.tmp.name, updated)
+        code, out, err = run_cli("validate", "--manifest", str(path))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("OK ", out)
+
+
 if __name__ == "__main__":
     unittest.main()
