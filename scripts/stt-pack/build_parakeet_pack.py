@@ -75,6 +75,25 @@ def _norm_wheels(wheels):
     return out
 
 
+def _wheel_filename_duplicates(wheels):
+    """Return the set of wheel filenames listed more than once.
+
+    A lock or PACK.json that lists the same wheel filename twice (even for a
+    different target or digest) is ambiguous: normalizing by filename would
+    silently collapse the rows, letting the builder accept a pack the runner
+    (which expands every row) rejects. Callers must reject duplicates before
+    comparing inventories.
+    """
+    seen = set()
+    dups = set()
+    for w in wheels:
+        fn = w.get("filename")
+        if fn in seen:
+            dups.add(fn)
+        seen.add(fn)
+    return dups
+
+
 def pack_json_problems(pack, lock):
     """Assert the pack's PACK.json exactly matches the lock's canonical inventory.
 
@@ -92,6 +111,14 @@ def pack_json_problems(pack, lock):
     except ValueError as exc:
         return [f"pack.json cannot parse {path}: {exc}"]
     problems = []
+    # Reject duplicate wheel filenames before normalizing: _norm_wheels keys by
+    # filename, so a second row with the same filename (even for another target
+    # or digest) would silently collapse. The runner expands every row and would
+    # then reject the missing copy, so the two verifiers must agree here.
+    for fn in sorted(_wheel_filename_duplicates(lock["wheels"])):
+        problems.append(f"lock lists wheel {fn} more than once")
+    for fn in sorted(_wheel_filename_duplicates(data.get("wheels", []))):
+        problems.append(f"pack.json lists wheel {fn} more than once")
     if data.get("schema") != "edge-llm-stt-pack/1":
         problems.append(f"pack.json schema {data.get('schema')!r} != lock schema")
     # Identity fields, compared only when the lock carries them (the test

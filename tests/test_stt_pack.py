@@ -550,6 +550,26 @@ class TestBuilderRunnerParity(unittest.TestCase):
         self.assertFalse(self._builder_ok())
         self.assertFalse(self._runner_ok())
 
+    def test_duplicate_wheel_filename_parity(self):
+        # Review blocker: a conflicting duplicate wheel row (same filename,
+        # different target/digest) added to the shipped PACK.json must be
+        # rejected by BOTH verifiers before normalizing. The builder trusts the
+        # clean external lock and would collapse PACK.json's rows by filename
+        # (accepting), while the runner expands both rows and rejects the
+        # missing wheel copy. Refresh SHA256SUMS so the only divergence is the
+        # duplicated wheel filename in PACK.json.
+        dup = dict(self.fx.lock["wheels"][0])
+        dup["arch"] = "aarch64"
+        dup["sha256"] = sha256_bytes(b"conflicting-wheel-copy")
+        dup["bytes"] = len(b"conflicting-wheel-copy")
+        pack_json = json.loads((self.fx.pack / "PACK.json").read_text(encoding="utf-8"))
+        pack_json["wheels"] = [dup] + pack_json["wheels"]
+        (self.fx.pack / "PACK.json").write_text(json.dumps(pack_json, indent=2) + "\n", encoding="utf-8")
+        self.fx._write_sums()
+        self._assert_parity()
+        self.assertFalse(self._builder_ok())
+        self.assertFalse(self._runner_ok())
+
 
 class TestUnsafeWheel(unittest.TestCase):
     def setUp(self):

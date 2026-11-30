@@ -91,8 +91,32 @@ def is_allowed(rel, allowed):
     return rel in allowed or any(rel.startswith(p) for p in FIXED_OUTPUT_PREFIXES)
 
 
+def wheel_filename_duplicates(wheels):
+    """Return the set of wheel filenames listed more than once.
+
+    Mirrors build_parakeet_pack._wheel_filename_duplicates: a PACK.json that
+    lists the same wheel filename twice (even for another target or digest)
+    must be rejected before the inventory is normalized, so the shipped runner
+    and the builder agree on the same canonical set.
+    """
+    seen = set()
+    dups = set()
+    for w in wheels:
+        fn = w.get("filename")
+        if fn in seen:
+            dups.add(fn)
+        seen.add(fn)
+    return dups
+
+
 def verify_pack():
     pack_json = load_pack_json()
+    # Reject duplicate wheel filenames before deriving the allowed set: a
+    # repeated filename (even for another target) would otherwise collapse in
+    # the builder's filename-keyed normalization while the runner expands every
+    # row, so the two verifiers must fail closed here in lockstep.
+    for fn in sorted(wheel_filename_duplicates(pack_json.get("wheels", []))):
+        fail(f"pack.json lists wheel {fn} more than once")
     allowed = locked_paths(pack_json) | set(FIXED_OUTPUT_FILES)
     sums = PACK / "SHA256SUMS"
     if not sums.is_file():
