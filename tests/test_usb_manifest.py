@@ -1382,6 +1382,190 @@ class TestRehearseAdapterGating(unittest.TestCase):
         self.assertEqual(Path(adapter_path).name, adapter)
 
 
+class TestInventoryFixture(unittest.TestCase):
+    """The Markdown inventory over a fixture kit whose path contains a space."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "kit with space"
+        self.kit = self.root / "edge-llm-usb"
+        self.kit.mkdir(parents=True)
+        # The revision the report must quote verbatim.
+        (self.kit / ".portable-complete").write_text(
+            "0123456789abcdef0123456789abcdef01234567\n", encoding="utf-8")
+        self.data = load()
+        for art in self.data["artifacts"]:
+            for arch in art["architectures"]:
+                kit_path = art["kit_path"].replace("{arch}", arch)
+                bundle = self.kit / Path(kit_path).parent
+                bundle.mkdir(parents=True, exist_ok=True)
+                model = bundle / art["filename"]
+                model.write_bytes(b"fixture-" + art["id"].encode())
+                art["sha256"] = hashlib.sha256(model.read_bytes()).hexdigest()
+                art["bytes"] = model.stat().st_size
+                for extra in art["bundle_files"]:
+                    if extra != art["filename"]:
+                        (bundle / extra).write_bytes(b"bin")
+                lines = [f"{hashlib.sha256((bundle / name).read_bytes()).hexdigest()} "
+                         f" {name}" for name in art["bundle_files"]]
+                (bundle / "SHA256SUMS").write_text("\n".join(lines) + "\n",
+                                                   encoding="utf-8")
+        self.manifest = write_manifest(self.tmp.name, self.data)
+
+    def _snapshot(self):
+        entries = []
+        for dirpath, dirnames, filenames in os.walk(self.root):
+            dirnames.sort()
+            for name in sorted(filenames):
+                full = Path(dirpath) / name
+                entries.append((str(full.relative_to(self.root)),
+                                "link" if full.is_symlink() else full.read_bytes()))
+            for name in sorted(dirnames):
+                full = Path(dirpath) / name
+                if full.is_symlink():
+                    entries.append((str(full.relative_to(self.root)), "link"))
+        return entries
+
+    def _inventory(self, *extra):
+        return run_cli("inventory", str(self.kit), "--manifest", str(self.manifest),
+                       "--date", "2026-11-29", *extra)
+
+    def test_report_matches_the_fixture_and_writes_nothing(self):
+        before = self._snapshot()
+        code, out, err = self._inventory()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(before, self._snapshot(), "inventory mutated the fixture")
+
+        # Exact bundle count: every artifact on every architecture it declares.
+        expected = sum(len(a["architectures"]) for a in self.data["artifacts"])
+        self.assertIn(f"- Manifest artifacts: {len(self.data['artifacts'])}", out)
+        for arch in usb_manifest.ARCHES:
+            selected = [a for a in self.data["artifacts"] if arch in a["architectures"]]
+            section = out.split(f"## {arch}\n", 1)[1].split("\n## ", 1)[0]
+            self.assertEqual(sum(1 for line in section.splitlines()
+                                 if line.startswith("| ") and "---" not in line),
+                             len(selected) + 1,  # header row
+                             f"{arch} row count")
+
+        # Per-architecture deduped declared byte total.
+        for arch in usb_manifest.ARCHES:
+            selected = [a for a in self.data["artifacts"] if arch in a["architectures"]]
+            deduped = {a["filename"]: a["bytes"] for a in selected}
+            self.assertIn(f"| {arch} | {len(selected)} | {sum(deduped.values())} |", out)
+
+        # The declared sha256 and the on-disk size of one bundle, both read
+        # from the kit rather than invented.
+        art = self.data["artifacts"][0]
+        bundle = self.kit / art["kit_path"].replace("{arch}", "aarch64")
+        model = bundle.parent / art["filename"]
+        aarch64_section = out.split("## x86_64")[0]
+        row = next(line for line in aarch64_section.splitlines()
+                   if line.startswith(f"| {art['id']} |"))
+        self.assertIn(f"| {art['sha256']} | {model.stat().st_size} |", row)
+        self.assertIn("| OK |", row)
+        self.assertIn("`0123456789abcdef0123456789abcdef01234567`", out)
+        self.assertIn("declared artifacts are verified (OK)", out)
+
+    def test_missing_bundle_is_reported_clearly(self):
+        art = self.data["artifacts"][0]
+        model = self.kit / art["kit_path"].replace("{arch}", "x86_64")
+        model.unlink()
+        before = self._snapshot()
+        code, out, err = self._inventory()
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("- Missing items: 1", out)
+        self.assertIn(f"  - MISSING {art['id']}[x86_64]", out)
+        self.assertIn(f"| {art['id']} |", out)
+        self.assertIn("| MISSING |", out)
+        self.assertEqual(before, self._snapshot(), "inventory mutated the fixture")
+
+    def test_corrupt_kit_fails_closed(self):
+        (self.kit / ".portable-complete").write_text("not-a-revision\n",
+                                                     encoding="utf-8")
+        code, out, err = self._inventory()
+        self.assertEqual(code, 2, out + err)
+        self.assertEqual(out, "")
+        self.assertIn("not a hex revision", err)
+
+    def test_symlink_escape_fails_closed(self):
+        art = next(a for a in self.data["artifacts"] if a["id"] == "gemma-4-e4b-q4")
+        outside = Path(self.tmp.name) / "outside-tree"
+        outside.mkdir()
+        # Gemma is x86_64-only, so its aarch64 bundle directory does not exist
+        # in the fixture; build the parent first, as a real kit would not.
+        bundle = self.kit / art["kit_path"].replace("{arch}", "aarch64")
+        bundle.parent.mkdir(parents=True, exist_ok=True)
+        bundle.symlink_to(outside)
+        code, out, err = self._inventory()
+        self.assertEqual(code, 2, out + err)
+        self.assertEqual(out, "")
+        self.assertIn("path escape", err)
+        self.assertNotIn("outside-tree", err)
+
+    def test_carriage_return_in_cell_does_not_split_the_row(self):
+        # A license id may carry a bare '\r' (validate only requires a
+        # non-empty string). It must be replaced like '\n' so the row stays
+        # on one line; the pipe and backslash escaping is unchanged.
+        for art in self.data["artifacts"]:
+            art["license"]["id"] = "mit\rBROKEN"
+        self.manifest = write_manifest(self.tmp.name, self.data)
+        code, out, err = self._inventory()
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("\r", out)
+        for line in out.splitlines():
+            if line.startswith("| ") and "mit" in line:
+                # A well-formed row has a fixed cell count and no stray CR.
+                self.assertEqual(line.count("|"), 11, line)
+        # Pipe and backslash escaping is preserved.
+        for art in self.data["artifacts"]:
+            art["license"]["id"] = "a|b\\c"
+        self.manifest = write_manifest(self.tmp.name, self.data)
+        code, out, err = self._inventory()
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("a\\|b\\\\c", out)
+
+    def test_oversized_marker_is_rejected_not_truncated(self):
+        # 40 hex chars + 216 spaces + 'invalid' is 263 bytes: the first 256
+        # bytes strip() to a valid revision, so reading only KIT_MARKER_MAX
+        # would pass. The oversized marker must fail closed.
+        marker = self.kit / ".portable-complete"
+        marker.write_text("0" * 40 + " " * 216 + "invalid", encoding="utf-8")
+        code, out, err = self._inventory()
+        self.assertEqual(code, 2, out + err)
+        self.assertEqual(out, "")
+        self.assertIn("exceeds", err)
+
+    def test_omitted_fallback_behaves_like_null(self):
+        # validate_manifest reads fallback with .get(); an omitted key must
+        # not raise KeyError in the inventory row builder.
+        for art in self.data["artifacts"]:
+            art.pop("fallback", None)
+        self.manifest = write_manifest(self.tmp.name, self.data)
+        code, out, err = self._inventory()
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("| OK |", out)
+
+    def test_marker_replacement_between_snapshots_is_caught(self):
+        # The first snapshot must precede the marker read: a marker swapped
+        # after the snapshot but before the final comparison changes the tree
+        # and must fail closed rather than report the old revision.
+        real_revision = usb_manifest._kit_revision
+        marker = self.kit / ".portable-complete"
+
+        def swapping_revision(kit):
+            rev = real_revision(kit)
+            marker.write_text("fffffff\n", encoding="utf-8")
+            return rev
+
+        with unittest.mock.patch.object(usb_manifest, "_kit_revision",
+                                        swapping_revision):
+            code, out, err = self._inventory()
+        self.assertEqual(code, 2, out + err)
+        self.assertEqual(out, "")
+        self.assertIn("kit tree changed during inventory", err)
+
+
 class TestCliHelp(unittest.TestCase):
     def test_full_hash_help_names_the_sha256sums_check(self):
         # --full-hash checks each file against its SHA256SUMS entry; it does
