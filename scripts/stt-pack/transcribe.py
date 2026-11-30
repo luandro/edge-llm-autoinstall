@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import platform
 import sys
+import tempfile
 import zipfile
 
 PACK = Path(__file__).resolve().parent.parent
@@ -84,8 +85,7 @@ def unzip_wheels(arch, py):
     src = WHEELS / arch / py
     if not src.is_dir():
         fail(f"no wheels for {arch}/{py}: {src}")
-    dest = PACK / ".site"
-    dest.mkdir(exist_ok=True)
+    dest = Path(tempfile.mkdtemp(prefix="stt-site-"))
     for wheel in sorted(src.glob("*.whl")):
         with zipfile.ZipFile(wheel) as zf:
             for member in zf.namelist():
