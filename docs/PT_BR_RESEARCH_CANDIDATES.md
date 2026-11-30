@@ -21,8 +21,9 @@ fails every command (fail-closed). Each candidate records `id`, `repo`, `role`
 `proposed_pack`, `license {id, review, attribution_required}`, `files` (bare
 filenames, `[]` when unresolved), `revision`/`sha256`/`bytes` (present and
 null), `evidence [{kind, ref}]`, `fallback_artifact` (an existing artifact id),
-`complements` (another candidate id) and an optional `upstream_snapshot
-{revision, observed, used_storage_bytes}`. Kit/pack keys (`kit_path`,
+`complements` (another candidate id), an optional `upstream_snapshot
+{revision, observed, lastModified, used_storage_bytes}`, and an optional
+`model_type` (e.g. `nemo-conformer-tdt`). Kit/pack keys (`kit_path`,
 `bundle_files`, `pack`, `profiles`, `standalone_load`, `dependencies`,
 `fallback`) are forbidden on a candidate.
 

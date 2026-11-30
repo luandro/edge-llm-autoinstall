@@ -1793,7 +1793,9 @@ class TestCandidates(unittest.TestCase):
         self.assertEqual(cal["complements"], "parakeet-tdt-ptbr-30s-int8")
         self.assertEqual(cal["upstream_snapshot"], {
             "revision": "7d84392553633a8e5bdca7eccb5ae25467e9572f",
-            "observed": "2026-11-30", "used_storage_bytes": 933479028})
+            "observed": "2026-11-30", "lastModified": "2026-05-04",
+            "used_storage_bytes": 933479028})
+        self.assertEqual(cal["model_type"], "nemo-conformer-tdt")
         url = "https://huggingface.co/calneymgp/parakeet-tdt-0.6b-v3-ptBR-TAGARELA-onnx-int8"
         self.assertEqual([e["kind"] for e in cal["evidence"]],
                          ["upstream-metadata", "publisher-claim"])
