@@ -307,6 +307,36 @@ class TestBuildVerifyOnly(unittest.TestCase):
             self._verify()
         self.assertIn("extra", (self.last_out + str(ctx.exception)).lower())
 
+    def test_missing_model_row_rejected(self):
+        # Blocker 1: an intact model file whose SHA256SUMS row was removed must
+        # fail closed. A manifest entry is required for every locked path.
+        kept = [ln for ln in (self.fx.pack / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+                if "model/encoder-model.int8.onnx" not in ln]
+        (self.fx.pack / "SHA256SUMS").write_text("\n".join(kept) + "\n", encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx:
+            self._verify()
+        self.assertIn("sha256sums row", (self.last_out + str(ctx.exception)).lower())
+
+    def test_empty_sums_rejected(self):
+        # Blocker 1: an empty SHA256SUMS must fail closed even when the pack
+        # contains only the locked files.
+        (self.fx.pack / "SHA256SUMS").write_text("", encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx:
+            self._verify()
+        self.assertIn("sha256sums row", (self.last_out + str(ctx.exception)).lower())
+
+    def test_extra_file_with_digest_row_rejected(self):
+        # Blocker 2: adding an extra file AND its digest to SHA256SUMS must
+        # still fail. The allowed set is derived from the lock + fixed outputs,
+        # never from SHA256SUMS.
+        stray = self.fx.pack / "model" / "stray.bin"
+        stray.write_bytes(b"stray")
+        with (self.fx.pack / "SHA256SUMS").open("a", encoding="utf-8") as fh:
+            fh.write(f"{sha256_bytes(b'stray')}  model/stray.bin\n")
+        with self.assertRaises(SystemExit) as ctx:
+            self._verify()
+        self.assertIn("extra", (self.last_out + str(ctx.exception)).lower())
+
 
 class TestUnsafeWheel(unittest.TestCase):
     def setUp(self):

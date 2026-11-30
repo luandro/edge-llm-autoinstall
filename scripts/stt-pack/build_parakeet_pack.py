@@ -32,6 +32,15 @@ BASE = "https://huggingface.co"
 FROZEN_KIT = Path("/home/luandro/edge-workshop-kit-archive/edge-llm-usb")
 WHEEL_ARCHES = ("x86_64", "aarch64")
 WHEEL_PYTHONS = ("cp311", "cp312", "cp313")
+# Files the builder itself publishes besides the locked model/wheel inventory.
+# verify-only derives the allowed path set from the lock plus these fixed
+# outputs; SHA256SUMS never expands the allowed set.
+FIXED_OUTPUT_FILES = ("PACK.json", "SHA256SUMS", "run/transcribe.py")
+FIXED_OUTPUT_PREFIXES = ("NOTICES/",)
+
+
+def is_fixed_output(rel):
+    return rel in FIXED_OUTPUT_FILES or any(rel.startswith(p) for p in FIXED_OUTPUT_PREFIXES)
 
 
 def fail(message):
@@ -315,6 +324,15 @@ def verify_pack(pack, lock):
         for arch, py in wheel_target_dir(pack, wheel):
             rel = f"wheels/{arch}/{py}/{wheel['filename']}"
             expected[rel] = (wheel["bytes"], "sha256", wheel["sha256"])
+
+    # 3) SHA256SUMS must carry a row for every locked path. A missing or empty
+    #    manifest, or any locked path without a row, fails closed: dropping a
+    #    checksum row must not let an intact-but-unlisted file through.
+    for rel in expected:
+        if rel not in recorded:
+            print(f"MISSING SHA256SUMS ROW {rel}")
+            problems += 1
+
     for rel, (size, kind, digest) in expected.items():
         path = pack / rel
         if not path.is_file():
@@ -330,15 +348,19 @@ def verify_pack(pack, lock):
             print(f"MISMATCH {rel}")
             problems += 1
 
-    # 3) Reject any file on disk that is neither locked inventory nor recorded.
-    allowed = set(expected) | set(recorded) | {"SHA256SUMS"}
+    # 4) Reject any file on disk that is neither locked inventory nor a fixed
+    #    builder output. The allowed set is derived from the lock and the
+    #    builder's fixed files, never from SHA256SUMS, so adding an extra
+    #    file's digest to the manifest cannot make it pass.
+    allowed = set(expected) | set(FIXED_OUTPUT_FILES)
     for path in sorted(pack.rglob("*")):
         if not path.is_file():
             continue
         rel = path.relative_to(pack).as_posix()
-        if rel not in allowed:
-            print(f"EXTRA {rel}")
-            problems += 1
+        if rel in allowed or any(rel.startswith(p) for p in FIXED_OUTPUT_PREFIXES):
+            continue
+        print(f"EXTRA {rel}")
+        problems += 1
 
     if problems:
         fail(f"{problems} problem(s) verifying {pack}")
