@@ -1779,7 +1779,7 @@ class TestCandidates(unittest.TestCase):
         self.assertEqual(cal["role"], "stt")
         self.assertEqual(cal["host"], "huggingface")
         self.assertEqual(cal["targets"], ["pi5-4gb", "nuc-n95", "k11"])
-        self.assertEqual(cal["status"], "candidate")
+        self.assertEqual(cal["status"], "research-only")
         self.assertEqual(cal["proposed_pack"], "optional")
         self.assertEqual(cal["license"], {"id": "cc-by-4.0", "review": "pending",
                                           "attribution_required": True})
@@ -1809,6 +1809,44 @@ class TestCandidates(unittest.TestCase):
             for key in required:
                 self.assertIn(key, cand, f"{cand['id']} missing {key}")
 
+    def test_thirty_s_entry_is_exact(self):
+        cands = usb_manifest.candidates(self.data)
+        self.assertEqual(len(cands), 8)
+        thirty = next(c for c in cands
+                      if c["id"] == "parakeet-tdt-ptbr-30s-int8")
+        self.assertEqual(
+            thirty["repo"], "alefiury/parakeet-tdt-v3-ptBR-30s-onnx")
+        self.assertEqual(
+            thirty["base_repo"], "alexandreacff/parakeet-tdt-v3-ptBR-30s")
+        self.assertEqual(thirty["role"], "stt")
+        self.assertEqual(thirty["host"], "huggingface")
+        self.assertEqual(thirty["targets"], ["pi5-4gb", "nuc-n95", "k11"])
+        self.assertEqual(thirty["status"], "candidate")
+        self.assertEqual(thirty["proposed_pack"], "core")
+        self.assertEqual(thirty["license"], {"id": "cc-by-4.0", "review": "pending",
+                                            "attribution_required": True})
+        self.assertEqual(thirty["files"], ["config.json", "encoder-model.int8.onnx",
+                                           "decoder_joint-model.int8.onnx", "nemo128.onnx",
+                                           "vocab.txt", "README.md"])
+        self.assertIsNone(thirty["revision"])
+        self.assertIsNone(thirty["sha256"])
+        self.assertIsNone(thirty["bytes"])
+        self.assertEqual(thirty["fallback_artifact"], "whisper-base")
+        self.assertEqual(thirty["complements"],
+                         "parakeet-tdt-ptbr-tagarela-int8-calneymgp")
+        self.assertEqual(thirty["upstream_snapshot"], {
+            "revision": "467eab0884532adfb9d532c074efa1230962ce34",
+            "observed": "2026-11-30", "lastModified": "2026-11-12T15:14:17Z",
+            "used_storage_bytes": 3222548801})
+        self.assertEqual(thirty["model_type"], "nemo-conformer-tdt")
+        api = "https://huggingface.co/api/models/alefiury/parakeet-tdt-v3-ptBR-30s-onnx"
+        tree = api + "/tree/main?recursive=true&expand=true"
+        card = "https://huggingface.co/alefiury/parakeet-tdt-v3-ptBR-30s-onnx/raw/main/README.md"
+        self.assertEqual([e["kind"] for e in thirty["evidence"]],
+                         ["upstream-metadata", "upstream-metadata", "publisher-claim"])
+        self.assertEqual([e["ref"] for e in thirty["evidence"]],
+                         [api, tree, card])
+
     def test_tsv_v2rows_inventory_byte_identical(self):
         for cmd in ("tsv", "v2-rows"):
             with self.subTest(cmd=cmd):
@@ -1824,6 +1862,8 @@ class TestCandidates(unittest.TestCase):
                     self.assertNotIn(cand["id"], out_a)
                 self.assertNotIn(
                     "calneymgp/parakeet-tdt-0.6b-v3-ptBR-TAGARELA-onnx-int8", out_a)
+                self.assertNotIn(
+                    "alefiury/parakeet-tdt-v3-ptBR-30s-onnx", out_a)
         code_a, out_a, err_a = run_cli("inventory", str(self.kit), "--manifest",
                                        str(self.with_c), "--date", "2026-11-29")
         code_b, out_b, err_b = run_cli("inventory", str(self.kit), "--manifest",
