@@ -217,3 +217,21 @@ if python3 scripts/stt-pack/build_parakeet_pack.py --staging "$PWD/docs" --dry-r
   echo 'FAIL: STT pack accepted a docs/ staging path'; exit 1
 fi
 echo 'PASS: STT Parakeet pack dry-run plan and staging rejection'
+
+# Optional OPUS-MT EN->pt-BR translation pack: offline checks only, no downloads.
+python3 -m py_compile scripts/translation-pack/build_translation_pack.py scripts/translation-pack/translate.py tests/test_translation_pack.py
+bash -n scripts/translation-pack/rehearse-translation.sh
+python3 -m unittest tests.test_translation_pack >/dev/null
+echo 'PASS: translation OPUS pack unittest suite'
+tp_plan="$(python3 scripts/translation-pack/build_translation_pack.py --staging "$tmp/tp" --dry-run)"
+grep -Fq 'opus-mt-en-ptbr-ct2-int8' <<<"$tp_plan"
+if python3 scripts/translation-pack/build_translation_pack.py --staging "$PWD/scripts" --dry-run >/dev/null 2>&1; then
+  echo 'FAIL: translation pack accepted a repo staging path'; exit 1
+fi
+if python3 scripts/translation-pack/build_translation_pack.py --staging "$PWD" --dry-run >/dev/null 2>&1; then
+  echo 'FAIL: translation pack accepted the repo root as staging'; exit 1
+fi
+if python3 scripts/translation-pack/build_translation_pack.py --staging "$PWD/docs" --dry-run >/dev/null 2>&1; then
+  echo 'FAIL: translation pack accepted a docs/ staging path'; exit 1
+fi
+echo 'PASS: translation OPUS pack dry-run plan and staging rejection'

@@ -102,6 +102,18 @@ por `scripts/stt-pack/build_parakeet_pack.py`, com trava em
 manifesto; os campos de trava do candidato aqui continuam `null` até promoção.
 Veja [STT Parakeet pack](STT_PARAKEET_PACK.md).
 
+### Pacote de tradução offline EN→pt-BR (fora do kit)
+
+O candidato `opus-mt-tc-big-en-pt` (repo `Helsinki-NLP/opus-mt-tc-big-en-pt`,
+revisão `9f2863d…`) é convertido num pacote offline separado por
+`scripts/translation-pack/build_translation_pack.py`, com trava em
+`scripts/translation-pack/opus-mt-en-ptbr-ct2-int8.lock.json` (nove entradas de
+primeira parte, conversão CTranslate2 int8, token de destino `>>pob<<`). O
+comparador `gow-solucoes/opus-mt-en-pt-ct2`
+(`opus-mt-en-pt-ct2-int8-gow-solucoes`) fica `research-only`. O pacote nunca entra
+no kit nem nos totais; os campos de trava dos candidatos aqui continuam `null` até
+promoção. Veja [Translation OPUS pack](TRANSLATION_OPUS_PACK.md).
+
 ## Demais candidatos (nota de pesquisa, fora do manifesto)
 
 - `joaorura` sherpa-onnx (~671 MB, sem WER reportado).
