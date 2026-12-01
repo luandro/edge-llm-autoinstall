@@ -1520,6 +1520,30 @@ class TestRehearsalScript(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self._assert_mounts(self._run_line())
 
+    def test_samples_prefixed_references_row_fails_before_docker(self):
+        # `sha256sum --strict -c` runs FROM the samples dir, so a valid row's
+        # filename field is exactly REFERENCES.txt with no directory prefix. A
+        # "samples/REFERENCES.txt" row would verify samples/samples/REFERENCES.txt
+        # (a different/nonexistent file) and must be rejected before docker.
+        (self.samples / "OTHER.txt").write_text("x", encoding="utf-8")
+        (self.samples / "SHA256SUMS").write_text(
+            f"{sha256_bytes((self.samples / 'REFERENCES.txt').read_bytes())}  samples/REFERENCES.txt\n"
+            f"{sha256_bytes(b'x')}  OTHER.txt\n", encoding="utf-8")
+        res = self._run(["--pack", str(self.pack), "--kit", str(self.kit)])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self._run_line(), None)
+
+    def test_trailing_space_references_row_fails_before_docker(self):
+        # A trailing space after the filename field must NOT satisfy the pin (the
+        # regex requires the name field to be exactly REFERENCES.txt at EOL).
+        (self.samples / "OTHER.txt").write_text("x", encoding="utf-8")
+        (self.samples / "SHA256SUMS").write_text(
+            f"{sha256_bytes((self.samples / 'REFERENCES.txt').read_bytes())}  REFERENCES.txt \n"
+            f"{sha256_bytes(b'x')}  OTHER.txt\n", encoding="utf-8")
+        res = self._run(["--pack", str(self.pack), "--kit", str(self.kit)])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self._run_line(), None)
+
     def test_duplicate_en_line_fails_before_docker(self):
         (self.samples / "REFERENCES.txt").write_text(
             "EN: one.\nEN: two.\n", encoding="utf-8")
@@ -2087,7 +2111,7 @@ class TestFetchFilePartCleanup(unittest.TestCase):
 class TestSwapRecovery(unittest.TestCase):
     """Blocker 2: an interrupted swap self-heals; the prior pack is never stranded."""
 
-    def _run_build(self, staging, lock, fx):
+    def _run_build(self, staging, lock, fx, free=10 ** 12):
         args = build_mod.argparse.Namespace(
             staging=str(staging), dry_run=False, verify_only=False, yes=True,
             reference_convert=False)
@@ -2112,7 +2136,7 @@ class TestSwapRecovery(unittest.TestCase):
                     unittest.mock.patch.object(build_mod, "convert", fake_convert), \
                     unittest.mock.patch.object(
                         build_mod.shutil, "disk_usage",
-                        lambda p: type("D", (), {"free": 10 ** 12})()), \
+                        lambda p: type("D", (), {"free": free})()), \
                     unittest.mock.patch.object(build_mod.os, "geteuid", lambda: 1):
                 build_mod.build(args)
         return buf.getvalue()
@@ -2174,6 +2198,33 @@ class TestSwapRecovery(unittest.TestCase):
         build_mod._recover_leftover_backup(pack, staging)
         self.assertTrue(pack.is_dir())
         self.assertFalse(stale.exists())
+        with contextlib.redirect_stdout(io.StringIO()):
+            build_mod.verify_pack(pack, lock)
+        self._no_leftovers(staging)
+
+    def test_leftover_backup_recovers_even_below_space_threshold(self):
+        # An interrupted swap leaves BOTH the .bak-<pid> backup and the temp pack
+        # on disk; that can push free space under the build threshold. Recovery
+        # must run BEFORE the space gate, so the prior pack is restored (not
+        # stranded) even when the run then fails on low space. Before the fix the
+        # space gate ran first and fail()ed before recovery, stranding the pack.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        staging = Path(tmp.name) / "staging"
+        staging.mkdir()
+        fx = PackFixture(staging)
+        lock = fx.lock
+        pack = staging / build_mod.PACK_NAME
+        backup = staging / f".{build_mod.PACK_NAME}.bak-99999"
+        os.replace(pack, backup)
+        self.assertFalse(pack.exists())
+        # free below the ~6 GB threshold (need >= 5 GB slack alone): the run must
+        # still fail on space, but ONLY after the prior pack has been recovered.
+        with self.assertRaises(SystemExit) as ctx:
+            self._run_build(staging, lock, fx, free=1)
+        self.assertIn("low free space", str(ctx.exception))
+        # Recovery preceded the gate: the prior pack is restored and verified.
+        self.assertTrue(pack.is_dir())
         with contextlib.redirect_stdout(io.StringIO()):
             build_mod.verify_pack(pack, lock)
         self._no_leftovers(staging)

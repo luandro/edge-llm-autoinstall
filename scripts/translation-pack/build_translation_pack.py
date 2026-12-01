@@ -926,6 +926,14 @@ def build(args):
     if not args.yes:
         if not sys.stdin.isatty() or input("Build OPUS-MT EN->pt-BR translation pack? [y/N] ").strip().lower() != "y":
             fail("no approval; rerun with --yes")
+    # Self-heal a swap interrupted on a previous run: restore a leftover backup
+    # into pack/ (or drop a stale one) before building, so the prior pack is never
+    # stranded under a .bak-<pid> sibling. This MUST run before the free-space
+    # check below: an interrupted swap leaves both the backup and the temp pack on
+    # disk, which can push free space under the threshold and otherwise fail every
+    # retry on low space before the prior pack is ever restored (permanent stranding).
+    _recover_leftover_backup(pack, staging)
+
     free = shutil.disk_usage(staging if staging.exists() else Path.home()).free
     # Headroom: source inputs + ~1 GB build wheels + output + 5 GB slack.
     build_total = sum(w["bytes"] for w in lock.get("converter", {}).get("build_wheels", []))
@@ -933,11 +941,6 @@ def build(args):
             + build_total + 1_000_000_000 + 5_000_000_000)
     if free < need:
         fail(f"low free space: {free} < {need}; keep ~6 GB headroom")
-
-    # Self-heal a swap interrupted on a previous run: restore a leftover backup
-    # into pack/ (or drop a stale one) before building, so the prior pack is never
-    # stranded under a .bak-<pid> sibling.
-    _recover_leftover_backup(pack, staging)
 
     # Atomic rebuild: build into a temp sibling dir and swap into pack/ only
     # after _populate_pack (which ends in _finalize_pack/verify_pack) succeeds.
