@@ -59,7 +59,12 @@ edge_detect_cpu_model() {
 }
 
 edge_detect_drm_vendor() {
-  local root="${EDGE_SETUP_SYSROOT:-}" vendor card
+  local root="" vendor card
+  # The sysroot fixture is honoured ONLY in --plan mode; a real run must read
+  # the real /sys, never a stale fixture left in the environment.
+  if [[ "${EDGE_SETUP_PLAN:-0}" == 1 ]]; then
+    root="${EDGE_SETUP_SYSROOT:-}"
+  fi
   for vendor in "$root/sys/class/drm" /sys/class/drm; do
     [[ -n "$vendor" && -d "$vendor" ]] || continue
     for card in "$vendor"/card*/device/vendor; do

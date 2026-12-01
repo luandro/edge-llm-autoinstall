@@ -17,6 +17,8 @@ import unittest
 REPO = Path(__file__).resolve().parents[1]
 ES = REPO / "scripts" / "edge-setup"
 DETECT = ES / "detect.sh"
+DISK = ES / "02-disk.sh"
+USERS = ES / "07-users.sh"
 PROFILES = REPO / "scripts" / "usb-build" / "device-profiles.json"
 
 
@@ -155,6 +157,22 @@ class DetectProfileTest(unittest.TestCase):
                 capture_output=True, text=True).stdout.strip()
             host_gib = int((int(mem) / 1048576) + 0.5)
             self.assertEqual(fields(res.stdout).get("RAM_GB"), str(host_gib))
+
+    def test_sysroot_ignored_by_drm_when_not_plan(self):
+        """A real run (plan=0) must ignore the sysroot DRM fixture.
+
+        The fixture advertises an AMD card; with plan=0 the real /sys is read,
+        so DRM_VENDOR must not be the fixture's 'amd'.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "nuc"
+            make_sysroot(root, "x86_64", 16384)
+            card = root / "sys" / "class" / "drm" / "card0" / "device"
+            card.mkdir(parents=True)
+            (card / "vendor").write_text("0x1002\n", encoding="utf-8")  # AMD
+            res = run_detect(root, "nuc-16gb", plan=0)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertNotEqual(fields(res.stdout).get("DRM_VENDOR"), "amd")
 
     def test_arch_none_host_fallback(self):
         """arch=None fixture falls back to uname; no unbound-variable crash."""
@@ -300,6 +318,95 @@ class WrapperGuardTest(unittest.TestCase):
         ok = subprocess.run(["bash", "-c", script, "_", "/tmp/whatever"],
                             capture_output=True, text=True)
         self.assertEqual(ok.returncode, 0, ok.stderr)
+
+
+class UsersPlanGateTest(unittest.TestCase):
+    """07-users must take the plan branch only when EDGE_SETUP_PLAN=1."""
+
+    def _run(self, tmp, plan):
+        env = {"PATH": "/usr/bin:/bin",
+               "EDGE_SETUP_PLAN": str(plan),
+               "EDGE_SETUP_SYSROOT": str(Path(tmp) / "sysroot"),
+               "EDGE_SETUP_STATE_DIR": str(Path(tmp) / "state"),
+               "EDGE_SETUP_LOG_DIR": str(Path(tmp) / "log"),
+               "EDGE_SETUP_LOG_FILE": str(Path(tmp) / "log" / "x.log"),
+               "EDGE_SETUP_FAILED_FILE": str(Path(tmp) / "FAILED"),
+               "EDGE_SETUP_KIT_REV": "testr1"}
+        return subprocess.run(["bash", str(USERS)], env=env,
+                              capture_output=True, text=True)
+
+    def test_sysroot_alone_does_not_take_plan_branch(self):
+        """SYSROOT set but PLAN=0 must NOT print the plan (it tries useradd)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            res = self._run(tmp, plan=0)
+            self.assertNotIn("PLAN would run: useradd", res.stdout + res.stderr)
+            self.assertNotIn("PLAN 07-users ok", res.stdout + res.stderr)
+
+    def test_plan_takes_plan_branch(self):
+        """PLAN=1 must print the plan and change nothing."""
+        with tempfile.TemporaryDirectory() as tmp:
+            res = self._run(tmp, plan=1)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("PLAN would run: useradd", res.stdout + res.stderr)
+
+
+class DiskLvmTest(unittest.TestCase):
+    """02-disk lvm branch: parse lv_path+vg_free_count from lvs, extend the
+    lv_path (never /dev/dm-N) only when free_count > 0, stay DRY under --plan.
+    """
+
+    def _run(self, tmp, plan, free_count):
+        bin_dir = Path(tmp) / "bin"
+        bin_dir.mkdir()
+        # Fake lsblk: the root source is an LVM leaf.
+        (bin_dir / "lsblk").write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ \" $* \" == *' -s '* ]]; then printf 'lvm\\n'; exit 0; fi\n"
+            "printf 'lvm  1  1\\n'\n", encoding="utf-8")
+        # Fake lvs: emit the LV path and the requested free count.
+        (bin_dir / "lvs").write_text(
+            "#!/usr/bin/env bash\n"
+            f"printf '/dev/vg0/root {free_count}\\n'\n", encoding="utf-8")
+        # Fake lvextend: record its argv so the test can assert the target.
+        (bin_dir / "lvextend").write_text(
+            "#!/usr/bin/env bash\n"
+            "printf '%s\\n' \"$*\" > \""
+            + str(Path(tmp) / "lvextend.args") + "\"\n", encoding="utf-8")
+        for tool in ("lsblk", "lvs", "lvextend"):
+            (bin_dir / tool).chmod(0o755)
+        env = {"PATH": f"{bin_dir}:/usr/bin:/bin",
+               "EDGE_SETUP_PLAN": str(plan),
+               "EDGE_SETUP_STATE_DIR": str(Path(tmp) / "state"),
+               "EDGE_SETUP_LOG_DIR": str(Path(tmp) / "log"),
+               "EDGE_SETUP_LOG_FILE": str(Path(tmp) / "log" / "x.log"),
+               "EDGE_SETUP_FAILED_FILE": str(Path(tmp) / "FAILED"),
+               "EDGE_SETUP_KIT_REV": "testr1"}
+        return subprocess.run(["bash", str(DISK)], env=env,
+                              capture_output=True, text=True)
+
+    def test_lvm_extends_lv_path_when_free(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            res = self._run(tmp, plan=0, free_count=42)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            args = (Path(tmp) / "lvextend.args").read_text().strip()
+            self.assertIn("/dev/vg0/root", args)
+            self.assertNotIn("/dev/dm-", args)
+
+    def test_lvm_skips_when_no_free(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            res = self._run(tmp, plan=0, free_count=0)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse((Path(tmp) / "lvextend.args").exists())
+            self.assertIn("no free extents", res.stdout + res.stderr)
+
+    def test_lvm_plan_is_dry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            res = self._run(tmp, plan=1, free_count=42)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse((Path(tmp) / "lvextend.args").exists())
+            combined = res.stdout + res.stderr
+            self.assertIn("PLAN would run: lvs", combined)
+            self.assertIn("PLAN would run: lvextend", combined)
 
 
 if __name__ == "__main__":

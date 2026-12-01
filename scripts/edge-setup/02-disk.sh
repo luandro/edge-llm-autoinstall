@@ -55,6 +55,20 @@ elif grep -Eq '(^| )(crypt|raid[0-9]+)( |$)' <<<"$types"; then
   log "SKIP+report: encrypted/raid ancestor in chain ($types) - not a plain grow target"
 elif [[ "$type" == "lvm" ]]; then
   action="lvextend"
+  # Query the LV path and the VG free count from LVM directly. lsblk has no VG
+  # column, and readlink -f turns /dev/mapper/<vg>-<lv> into /dev/dm-N, which
+  # lvextend rejects; lvs gives both the canonical LV path and the free count.
+  lv_path=""
+  free_count=""
+  if command -v lvs >/dev/null 2>&1; then
+    lvs_out="$(lvs --noheadings -o lv_path,vg_free_count -- "$src" 2>/dev/null || true)"
+    lv_path="$(awk 'NR==1 {print $1}' <<<"$lvs_out")"
+    free_count="$(awk 'NR==1 {print $2}' <<<"$lvs_out")"
+  fi
+  if [[ -z "$lv_path" ]]; then
+    action="skip"
+    log "SKIP+report: could not resolve an LV path from lvs for $src"
+  fi
 elif [[ "$type" == "part" && -n "$pkname" && -n "$partn" ]]; then
   action="growpart"
 else
@@ -64,7 +78,8 @@ fi
 if (( dry == 1 )); then
   case "$action" in
     lvextend)
-      log "PLAN would run: lvextend -r -l +100%FREE $src"
+      log "PLAN would run: lvs --noheadings -o lv_path,vg_free_count -- $src"
+      log "PLAN would run: lvextend -r -l +100%FREE ${lv_path:-<lv_path>} (only when vg_free_count > 0)"
       ;;
     growpart)
       log "PLAN would run: growpart --dry-run /dev/$pkname $partn"
@@ -81,15 +96,13 @@ fi
 case "$action" in
   lvextend)
     # Only extend when the VG actually has free extents; otherwise a no-op.
-    vgname="$(lsblk -ndo VG -- "$src" 2>/dev/null | tr -d ' ' || true)"
-    free_count=""
-    if [[ -n "$vgname" ]] && command -v vgs >/dev/null 2>&1; then
-      free_count="$(vgs --noheadings -o vg_free_count "$vgname" 2>/dev/null | tr -d ' ' || true)"
-    fi
+    # lv_path/free_count come from the lvs query above; never hand lvextend a
+    # /dev/dm-N path.
     if [[ "$free_count" =~ ^[0-9]+$ ]] && (( free_count > 0 )); then
-      lvextend -r -l +100%FREE "$src" || fail "$PHASE" "lvextend failed (filesystem left intact)"
+      log "lvextend: VG has $free_count free extents; growing $lv_path"
+      lvextend -r -l +100%FREE "$lv_path" || fail "$PHASE" "lvextend failed (filesystem left intact)"
     else
-      log "SKIP+report: VG ${vgname:-unknown} has no free extents (lvextend not needed)"
+      log "SKIP+report: VG for $lv_path has no free extents (lvextend not needed)"
     fi
     ;;
   growpart)

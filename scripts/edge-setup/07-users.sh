@@ -15,7 +15,7 @@ if (( ${EDGE_SETUP_PLAN:-0} == 0 )) && state_is_done "$PHASE" "$hash"; then
   exit 0
 fi
 
-if (( ${EDGE_SETUP_PLAN:-0} == 1 )) || [[ -n "${EDGE_SETUP_SYSROOT:-}" ]]; then
+if (( ${EDGE_SETUP_PLAN:-0} == 1 )); then
   log "PLAN would run: useradd --system --no-create-home --home-dir /var/lib/edge --shell /usr/sbin/nologin edge"
   log "PLAN would create: /var/lib/edge, /var/lib/edge/workspace"
   log "PLAN $PHASE ok (no changes)"
