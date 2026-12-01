@@ -1328,7 +1328,7 @@ class TestVerifierContainment(unittest.TestCase):
             (ext / "evil.py").write_bytes(b"print('pwned')\n")
             link = fx.pack / "wheels" / "aarch64"
             link.symlink_to(ext, target_is_directory=True)
-            return "evil.py"
+            return "external-target/evil.py"
         self._assert_case(mutate)
 
 

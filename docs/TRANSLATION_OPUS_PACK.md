@@ -39,9 +39,10 @@ references read-only; aarch64 prints `NOT-RUN` (no arm64 image).
 - `model/` — os cinco arquivos do CT2: `model.bin`, `config.json`,
   `shared_vocabulary.json` (gerados, pinados no lock `PINNED`), `source.spm` e
   `target.spm` (cópia verbatim dos arquivos de primeira parte).
-- `wheels/{x86_64,aarch64}/{cp311,cp312,cp313}/` — as rodas de runtime fixadas
+- `wheels/{x86_64,aarch64}/{cp311,cp312}/` — as rodas de runtime fixadas
   por URL, bytes e sha256 (`ctranslate2`, `sentencepiece`, `numpy`, `pyyaml` +
   dependências do METADATA da roda ctranslate2). torch/transformers nunca vão.
+  `cp313` fica de fora (não há roda `sentencepiece` cp313).
 - `run/translate.py` — o executor offline embarcado.
 - `NOTICES/ATTRIBUTION.txt` — a cadeia de atribuição (Helsinki-NLP/OPUS-MT,
   Tiedemann et al.), ainda `pending`, com "modified: converted to CTranslate2
@@ -54,38 +55,41 @@ references read-only; aarch64 prints `NOT-RUN` (no arm64 image).
 
 ```bash
 python3 scripts/translation-pack/build_translation_pack.py --staging /tmp/tp --dry-run
-python3 scripts/translation-pack/build_translation_pack.py --staging /tmp/tp --reference-convert
 python3 scripts/translation-pack/build_translation_pack.py --staging /tmp/tp --yes
 python3 scripts/translation-pack/build_translation_pack.py --staging /tmp/tp --verify-only
 ```
 
 `--dry-run` mostra o plano (entradas, rodas de build/runtime, imagem) sem rede.
-`--reference-convert` só é permitido em lock **BOOTSTRAP**: converte uma vez,
-imprime os pins de `files[]` e o veredito do comparador (MATCH/MISMATCH), e
-**nunca** publica. `--yes` exige lock **PINNED** e verifica cada arquivo gerado
-contra o lock antes de mover para `pack/model/`. O script recusa escrever no kit
+O lock versionado já está **PINNED** (os pins gerados foram gravados a partir das
+conversões de referência do operador — ver a transição abaixo), então o checkout
+normal usa `--yes`, que exige lock **PINNED** e verifica cada arquivo gerado
+contra o lock antes de mover para `pack/model/`. `--reference-convert` só é
+permitido em lock **BOOTSTRAP** e **não** faz parte do fluxo normal de um lock
+já pinado (falha por design em lock PINNED). O script recusa escrever no kit
 congelado, em qualquer USB preparado ou dentro do repositório, e recusa rodar
 como root.
 
-#### Transição BOOTSTRAP → PINNED (obrigatória)
+#### Transição BOOTSTRAP → PINNED (já concluída para o lock versionado)
 
 O lock versionado (`scripts/translation-pack/opus-mt-en-ptbr-ct2-int8.lock.json`)
-nasce **BOOTSTRAP**: a imagem do conversor, os nove hashes de `source_files[]` e
+**nasceu BOOTSTRAP** (imagem, nove `source_files[]` e os três `digest`/`bytes`
+gerados `null`) e **já foi pinado** pelo operador: as duas conversões de
+referência produziram pins byte-idênticos (comparador `gow-solucoes` = MATCH) e
 os três `digest`/`bytes` gerados (`model.bin`, `config.json`,
-`shared_vocabulary.json`) são `null`. Nesse estado `--yes` **falha por
-design** — um checkout limpo não consegue publicar até o lock ser pinado. A
-sequência do operador é:
+`shared_vocabulary.json`) foram gravados no lock, tornando-o **PINNED**. A
+sequência que o operador seguiu (reproduzível do zero) foi:
 
 1. Pinar `converter.image` (`name@sha256:<64hex>`), os nove `source_files[]`
    (bytes + sha256/git_blob_sha1, incluindo `README.md`) e as rodas de
    build/runtime.
-2. Rodar `--reference-convert` (agora com lock BOOTSTRAP válido) e **copiar os
+2. Rodar `--reference-convert` (com lock BOOTSTRAP válido) e **copiar os
    `generated digests` impressos** (`bytes=`/`sha256=`) para os três arquivos
    gerados no lock, tornando-o **PINNED**.
 3. Commitar o lock PINNED. Só então `--yes` constrói e publica.
 
 Ou seja: `--reference-convert` imprime os pins; o operador os grava no lock e
-commita; `--yes` só funciona depois dessa transição para PINNED.
+commita; `--yes` só funciona depois dessa transição para PINNED — que para o
+lock versionado **já ocorreu**.
 
 ### Comparador (gow-solucoes)
 
