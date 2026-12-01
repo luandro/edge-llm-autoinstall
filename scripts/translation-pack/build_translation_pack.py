@@ -597,10 +597,17 @@ def _build_convert_tmp(lock, convert_tmp, cache_source, cache_build):
 
 
 def _convert_argv(lock, in_dir, out_dir, build_dir):
-    """The C2 docker argv (list form): offline, hash-checked install + convert."""
+    """The C2 docker argv (list form): offline, hash-checked install + convert.
+
+    Runs as root with --no-new-privileges --cap-drop=all: under this host's
+    Docker userns-remap, container-root maps to the real host uid that owns the
+    bind-mounted /out, so an explicit --user <uid>:<gid> cannot write /out. The
+    one-shot container is already --network none --read-only with a pinned image,
+    so dropping all caps and forbidding privilege escalation keeps it tight. The
+    /tmp tmpfs is mounted exec because Docker mounts it noexec by default, which
+    breaks importing the installed ctranslate2 _ext...so.
+    """
     image = lock["converter"]["image"]
-    uid = os.getuid()
-    gid = os.getgid()
     req = "requirements.txt"
     inner = (
         f"pip install --no-index --find-links /wheels --no-deps --require-hashes "
@@ -611,8 +618,9 @@ def _convert_argv(lock, in_dir, out_dir, build_dir):
     )
     return [
         "docker", "run", "--rm", "--pull", "never", "--network", "none",
-        "--platform", "linux/amd64", "--user", f"{uid}:{gid}", "--memory", "8g",
-        "--read-only", "--tmpfs", "/tmp",
+        "--platform", "linux/amd64", "--memory", "8g",
+        "--read-only", "--tmpfs", "/tmp:rw,exec,nosuid,nodev",
+        "--no-new-privileges", "--cap-drop=all",
         "-e", "HF_HUB_OFFLINE=1", "-e", "TRANSFORMERS_OFFLINE=1", "-e", "HOME=/tmp",
         "--mount", f"type=bind,source={in_dir},target=/in,readonly",
         "--mount", f"type=bind,source={build_dir},target=/wheels,readonly",

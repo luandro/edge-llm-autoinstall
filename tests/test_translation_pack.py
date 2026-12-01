@@ -456,6 +456,12 @@ class TestConvertArgv(unittest.TestCase):
         self.assertIn("--pull never", line)
         self.assertIn("--read-only", line)
         self.assertIn("--platform linux/amd64", line)
+        self.assertIn("--tmpfs", line)
+        # /tmp tmpfs must be exec (Docker mounts it noexec, breaking the .so import).
+        self.assertIn("/tmp:rw,exec,nosuid,nodev", line)
+        # Root + hardening replaces --user (userns-remap maps root to the /out owner).
+        self.assertIn("--no-new-privileges", line)
+        self.assertIn("--cap-drop=all", line)
         self.assertIn(f"source={self.in_dir},target=/in,readonly", line)
         self.assertIn(f"source={self.build_dir},target=/wheels,readonly", line)
         self.assertIn(f"source={self.out_dir},target=/out", line)
@@ -466,10 +472,10 @@ class TestConvertArgv(unittest.TestCase):
         self.assertIn("--quantization int8", line)
         self.assertIn("--copy_files source.spm target.spm", line)
         self.assertIn("python:3.12-slim@sha256:" + "a" * 64, argv)
-        self.assertIn("--user", line)
         # /out must not be an ancestor of /in.
         self.assertFalse(build_mod.is_within(self.out_dir, self.in_dir))
         # Forbidden.
+        self.assertNotIn("--user", line)
         self.assertNotIn("--privileged", line)
         self.assertNotIn("-v /", line)
         self.assertNotIn("pytorch_model.bin", line)
