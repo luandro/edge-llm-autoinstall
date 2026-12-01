@@ -28,6 +28,14 @@ Subcommands:
                       with the declared and the on-disk values, deduped byte
                       totals, missing/mismatched/unlocked counts and a delta
                       note. Writes nothing, inside the kit or elsewhere.
+  device-profiles     Validate scripts/usb-build/device-profiles.json against
+    validate          the manifest: every referenced id exists, primary/alt
+                      LLM ids are locked (non-null revision/sha256/bytes) or
+                      explicitly research-only candidates, each device's arch
+                      matches its artifacts' supported arches, context>=64000.
+                      Fails closed with clear messages.
+  device-plan         Print the deduplicated byte total and resolved id list
+    --device <id>     for one device profile. No network.
 
 Offline only: no network, no credential, no writes. verify-kit refuses to
 write anything inside the kit and never follows a symlink out of the tree.
@@ -71,6 +79,21 @@ EVIDENCE_KINDS = ("upstream-metadata", "publisher-claim", "independent-measureme
 CANDIDATE_FORBIDDEN_KEYS = ("kit_path", "bundle_files", "pack", "profiles",
                             "standalone_load", "dependencies", "fallback")
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+# Device profiles (scripts/usb-build/device-profiles.json), schema
+# edge-device-profiles/1. A profile refers to artifact ids by role. The LLM
+# roles must resolve to locked artifacts (non-null revision/sha256/bytes) or
+# to an explicitly research-only candidate; the STT and decision roles may
+# also name a candidate. These enums keep a profile schema-simple and
+# validate-able.
+PROFILES_SCHEMA = "edge-device-profiles/1"
+DEVICE_ROLES = ("primary_llm", "alt_llm_a", "alt_llm_b", "stt_primary",
+                "stt_alt", "decision_tier0_1", "tier2_llm")
+LLM_ROLES = ("primary_llm", "alt_llm_a", "alt_llm_b", "tier2_llm")
+DEVICE_ARCHES = ("aarch64", "x86_64")
+DEVICE_ACCELS = ("cpu", "vulkan")
+DEVICE_MIN_CONTEXT = 64000
+DEVICE_MAX_STT_CHUNK_S = 28
 
 
 class ManifestError(Exception):
@@ -584,6 +607,7 @@ def legacy_tsv(artifacts):
 # build, not silently publish the wrong set.
 DEFAULT_MANIFEST = pathlib.Path(__file__).resolve().parent / "usb-build" / "artifacts.json"
 DEFAULT_TSV = pathlib.Path(__file__).resolve().parent / "usb-build" / "models.tsv"
+DEFAULT_PROFILES = pathlib.Path(__file__).resolve().parent / "usb-build" / "device-profiles.json"
 
 
 def _tsv_rows(tsv_path):
@@ -1345,6 +1369,178 @@ def cmd_inventory(args):
     return 0
 
 
+def _load_profiles(path):
+    """Load and JSON-parse the device profiles file. Raises ManifestError."""
+    try:
+        data = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    except OSError as exc:
+        _fail(f"cannot read device profiles {path}: {exc}")
+    except UnicodeDecodeError as exc:
+        _fail(f"device profiles are not valid UTF-8: {exc}")
+    except json.JSONDecodeError as exc:
+        _fail(f"device profiles are not valid JSON: {exc}")
+    if not isinstance(data, dict) or data.get("schema") != PROFILES_SCHEMA:
+        _fail(f"device profiles schema must be {PROFILES_SCHEMA!r}")
+    return data
+
+
+def _artifact_index(artifacts, cand_list):
+    """Map every artifact and candidate id to (kind, entry).
+
+    kind is "artifact" or "candidate". A candidate is research-only and never
+    on the kit; an artifact may be locked or unlocked.
+    """
+    index = {}
+    for art in artifacts:
+        index[art["id"]] = ("artifact", art)
+    for cand in cand_list:
+        index[cand["id"]] = ("candidate", cand)
+    return index
+
+
+def _is_locked(entry):
+    """True when an artifact entry carries a full lock (revision/sha256/bytes)."""
+    return (entry.get("revision") is not None
+            and entry.get("sha256") is not None
+            and entry.get("bytes") is not None)
+
+
+def _validate_device_roles(where, roles, index):
+    """Validate one device's role map. Raises ManifestError.
+
+    Every role in DEVICE_ROLES must be present and be a list of ids. Each id
+    must resolve to an artifact or candidate. LLM roles must resolve to a
+    locked artifact or an explicitly research-only candidate. STT and decision
+    roles may name any known id (the Parakeet candidate is research-only).
+    """
+    _require(isinstance(roles, dict), f"{where}.roles: must be an object")
+    for role in DEVICE_ROLES:
+        _require(role in roles, f"{where}.roles: missing role {role!r}")
+        ids = roles[role]
+        _require(isinstance(ids, list), f"{where}.roles.{role}: must be a list of ids")
+        for idx, aid in enumerate(ids):
+            rwhere = f"{where}.roles.{role}[{idx}]"
+            _require(isinstance(aid, str) and aid, f"{rwhere}: must be a non-empty id")
+            _check_no_control(aid, rwhere)
+            _require(aid in index, f"{rwhere}: unknown artifact/candidate id {aid!r}")
+            kind, entry = index[aid]
+            if role in LLM_ROLES:
+                if kind == "candidate":
+                    _require(entry.get("status") == "research-only",
+                             f"{rwhere}: LLM role {role} may only use a "
+                             f"research-only candidate, {aid!r} is "
+                             f"{entry.get('status')!r}")
+                else:
+                    _require(_is_locked(entry),
+                             f"{rwhere}: LLM role {role} requires a locked "
+                             f"artifact, {aid!r} is unlocked")
+
+
+def validate_profiles(data, artifacts, cand_list):
+    """Validate the device profiles document. Returns the devices dict.
+
+    Raises ManifestError. Checks the schema, the per-device fields (arch,
+    ram_min_gb, accel, context, swap, stt chunking, tts, telegram toolset),
+    that every referenced id exists, that LLM roles are locked or
+    research-only, and that each device's arch is supported by every artifact
+    it references.
+    """
+    for where, text in _walk_strings(data):
+        _check_encodable(text, where)
+    devices = data.get("devices")
+    _require(isinstance(devices, dict) and devices,
+             "devices: must be a non-empty object")
+    index = _artifact_index(artifacts, cand_list)
+    for did, dev in devices.items():
+        where = f"devices.{did}"
+        _require(isinstance(did, str) and re.match(r"^[a-z0-9][a-z0-9-]*$", did or ""),
+                 f"{where}: invalid device id {did!r}")
+        _check_no_control(did, where)
+        _require(isinstance(dev, dict), f"{where}: must be an object")
+        arch = dev.get("arch")
+        _require(arch in DEVICE_ARCHES,
+                 f"{where}.arch: must be one of {DEVICE_ARCHES}")
+        ram = dev.get("ram_min_gb")
+        _require(isinstance(ram, int) and not isinstance(ram, bool) and ram > 0,
+                 f"{where}.ram_min_gb: must be a positive integer")
+        _require(dev.get("accel") in DEVICE_ACCELS,
+                 f"{where}.accel: must be one of {DEVICE_ACCELS}")
+        ctx = dev.get("context")
+        _require(isinstance(ctx, int) and not isinstance(ctx, bool)
+                 and ctx >= DEVICE_MIN_CONTEXT,
+                 f"{where}.context: must be >= {DEVICE_MIN_CONTEXT}")
+        _require(dev.get("swap") in ("zram-only", "zram+swapfile"),
+                 f"{where}.swap: must be 'zram-only' or 'zram+swapfile'")
+        chunk = dev.get("stt_chunk_seconds_max")
+        _require(isinstance(chunk, int) and not isinstance(chunk, bool)
+                 and 0 < chunk <= DEVICE_MAX_STT_CHUNK_S,
+                 f"{where}.stt_chunk_seconds_max: must be in 1..{DEVICE_MAX_STT_CHUNK_S}")
+        _require(dev.get("tts") == "none",
+                 f"{where}.tts: must be 'none' (text-only default)")
+        toolset = dev.get("telegram_toolset")
+        _require(toolset == ["terminal"],
+                 f"{where}.telegram_toolset: must be exactly ['terminal']")
+        _require(isinstance(dev.get("target_unverified"), bool),
+                 f"{where}.target_unverified: must be a JSON true or false")
+        _require(isinstance(dev.get("notes"), str) and dev["notes"],
+                 f"{where}.notes: must be a non-empty string")
+        _validate_device_roles(where, dev.get("roles"), index)
+        # Architecture coverage: every referenced artifact must support the
+        # device's architecture. Candidates are research-only and not built
+        # per-arch, so they are exempt.
+        for role in DEVICE_ROLES:
+            for aid in dev["roles"][role]:
+                kind, entry = index[aid]
+                if kind != "artifact":
+                    continue
+                _require(arch in entry["architectures"],
+                         f"{where}.roles.{role}: artifact {aid!r} does not "
+                         f"support arch {arch!r} (has {entry['architectures']})")
+    return devices
+
+
+def _device_unique_artifacts(dev, index):
+    """Ordered unique artifact ids referenced by a device (candidates excluded)."""
+    seen = []
+    for role in DEVICE_ROLES:
+        for aid in dev["roles"][role]:
+            kind = index[aid][0]
+            if kind == "artifact" and aid not in seen:
+                seen.append(aid)
+    return seen
+
+
+def cmd_device_profiles(args):
+    data = load_manifest(args.manifest)
+    artifacts = validate_manifest(data)
+    prof = _load_profiles(args.profiles)
+    devices = validate_profiles(prof, artifacts, candidates(data))
+    print(f"OK {PROFILES_SCHEMA}: {len(devices)} device profiles")
+    for did, dev in devices.items():
+        print(f"  {did}: arch={dev['arch']} ram_min_gb={dev['ram_min_gb']} "
+              f"accel={dev['accel']} context={dev['context']} swap={dev['swap']}")
+    return 0
+
+
+def cmd_device_plan(args):
+    data = load_manifest(args.manifest)
+    artifacts = validate_manifest(data)
+    prof = _load_profiles(args.profiles)
+    devices = validate_profiles(prof, artifacts, candidates(data))
+    _require(args.device in devices,
+             f"unknown device id {args.device!r}; known: {sorted(devices)}")
+    dev = devices[args.device]
+    index = _artifact_index(artifacts, candidates(data))
+    unique = _device_unique_artifacts(dev, index)
+    total = 0
+    for aid in unique:
+        total += index[aid][1]["bytes"]
+    print(f"device {args.device}: {len(unique)} unique artifacts, {total} bytes")
+    for aid in unique:
+        print(f"  {aid}: {index[aid][1]['bytes']} bytes")
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="usb_manifest.py",
@@ -1378,6 +1574,25 @@ def build_parser():
     inventory.add_argument("--date", metavar="YYYY-MM-DD", default=None,
                            help="generation date to print (default: today, UTC, "
                                 "or SOURCE_DATE_EPOCH when set)")
+
+    profiles = sub.add_parser(
+        "device-profiles",
+        help="device profile subcommands")
+    profiles_sub = profiles.add_subparsers(dest="profiles_command", required=True)
+    dp_validate = profiles_sub.add_parser(
+        "validate", help="validate device-profiles.json against the manifest")
+    add_manifest(dp_validate)
+    dp_validate.add_argument("--profiles", default=str(DEFAULT_PROFILES),
+                             help="path to device-profiles.json")
+
+    dplan = sub.add_parser(
+        "device-plan",
+        help="deduplicated byte total and resolved id list for one device")
+    add_manifest(dplan)
+    dplan.add_argument("--profiles", default=str(DEFAULT_PROFILES),
+                       help="path to device-profiles.json")
+    dplan.add_argument("--device", required=True,
+                       help="device id to plan (e.g. pi5-4gb)")
     return parser
 
 
@@ -1391,8 +1606,13 @@ def main(argv=None):
         "plan": cmd_plan,
         "verify-kit": cmd_verify_kit,
         "inventory": cmd_inventory,
+        "device-plan": cmd_device_plan,
     }
     try:
+        if args.command == "device-profiles":
+            if args.profiles_command != "validate":
+                _fail(f"unknown device-profiles subcommand {args.profiles_command!r}")
+            return cmd_device_profiles(args)
         return handlers[args.command](args)
     except ManifestError as exc:
         print(f"ERROR: {_printable(exc)}", file=sys.stderr)

@@ -1,0 +1,83 @@
+# Edge device kit — P0 decision record
+
+Status: P0 decision record (2026-12-01). This file records the locked operator
+decisions and the shape of the v3 "single-USB edge appliance" kit. It is the
+source of truth for the P1 data files (`scripts/usb-build/device-profiles.json`)
+and the `device-profiles` / `device-plan` subcommands in `scripts/usb_manifest.py`.
+No downloads, no target measurement: every RAM / tok-s figure is an INFERRED
+budget until the target gates run.
+
+## Goal
+
+One USB stick that turns a freshly installed device into a working local
+Hermes-style assistant. It takes pt-BR voice or text over Telegram and answers
+in text (speech is opt-in). It uses no cloud model and needs only a Telegram bot
+token as human input. Three targets: D1 Pi 5 4 GB, D2 NUC 16 GB, D3 GMKtec
+32 GB.
+
+## Device profiles
+
+| id | arch | RAM min | accel | context | swap | STT primary | STT alt |
+|---|---|---|---|---|---|---|---|
+| `pi5-4gb` | aarch64 | 4 GB | cpu | 65536 | zram-only | parakeet-tdt-ptbr-30s-int8 (candidate) | whisper-base |
+| `nuc-16gb` | x86_64 | 16 GB | cpu | 65536 | zram+swapfile | parakeet-tdt-ptbr-30s-int8 (candidate) | whisper-base |
+| `gmktec-32gb` | x86_64 | 32 GB | vulkan | 65536 | zram+swapfile | parakeet-tdt-ptbr-30s-int8 (candidate) | whisper-base |
+
+All three use the LFM3-1.7B Hermes pair as the primary LLM
+(`lfm3-17b-q4` + `lfm3-hermes-lora-f16`); the merged GGUF
+(`lfm3-hermes-merged-q4`) is a PLANNED id, not referenced as a hard dependency.
+Per-device STT chunking is ≤28 s, TTS is `none`, and the Telegram toolset is
+`[terminal]` (shell as non-sudo `edge`). Full role maps live in
+`scripts/usb-build/device-profiles.json` (schema `edge-device-profiles/1`).
+
+## 14-phase edge-setup flow (summary)
+
+One root entrypoint, `sudo bash …/edge-setup [--plan]`, idempotent via
+`/var/lib/edge-setup/state/<phase>.done` (input-hash keyed). Phases:
+
+00 preflight · 01 detect · 02 disk · 03 swap · 04 os-deps · 05 time ·
+06 network · 07 users · 08 llm · 09 stt · 10 hermes · 11 telegram ·
+12 services · 13 verify.
+
+It detects the profile, grows the disk (LVM / growpart, never repartition),
+sets up zram (+ swapfile on D2/D3), installs offline OS deps, syncs time,
+creates the `edge` user and units, installs the profile's LLM (primary + A/B),
+Parakeet/Whisper STT, the rules/TF-IDF `edge-decision` plugin, and the
+lightest offline Hermes. `--plan` is a dry run; a failed phase stops the run
+and writes `/var/lib/edge-setup/FAILED`. Secrets are never logged.
+
+## Hermes wiring (summary)
+
+`config/hermes-edge/base.yaml` pins `model.provider: custom` at
+`http://127.0.0.1:8080/v1`, `context_length: 65536`, `fallback_providers: []`,
+`platform_toolsets.telegram: [terminal]`, `tts.provider: none`,
+`stt.provider: local_command` (language pt), and every `auxiliary.*` pinned to
+`main` (no `auto` cloud discovery). The `edge-decision` plugin
+(`pre_llm_call`) routes T0 rules → T1 TF-IDF/LogReg → optional T2 router LLM
+(D2/D3), fail-open to AGENT. A no-cloud verifier fails on any non-loopback
+base_url, non-empty fallbacks, `web`/`browser` toolsets, cloud TTS, `auto`
+aux, or stray `*_API_KEY`.
+
+## Operator decisions (locked 2026-12-01)
+
+- **D1 — D1 fallback if Gate G1 fails:** Hermes on Qwen3.5-0.8B @64K (NOT a
+  non-Hermes bridge).
+- **D2 — TTS:** text-only default (`tts.provider none`); Piper pt_BR is a
+  D2/D3 opt-in only.
+- **D3 — Hardware as assumed:** D2 nuc-16gb = N95/N97-class x86_64; D3
+  gmktec-32gb = K11 Ryzen 9 8945HS / Radeon 780M (Vulkan).
+- **D4 — Reuse frozen v2 artifacts READ-ONLY when sha256 matches; re-download
+  only missing.**
+- **D5 — Licenses approved:** LFM-1.0 (base + LoRA + merged) and CC-BY-4.0
+  Parakeet (attribution).
+- **D6 — Telegram:** one bot per device; owner-claim (first /start + one Y);
+  telegram toolset = `[terminal]` (shell as non-sudo `edge`).
+
+## Planned vs existing artifact ids
+
+`device-profiles.json` references only ids that exist in `artifacts.json`
+today, plus the research-only candidate `parakeet-tdt-ptbr-30s-int8`. The
+following plan ideals are PLANNED ids and are deliberately NOT referenced as
+hard dependencies: `lfm3-hermes-merged-q4` (merged GGUF), a portable Vulkan
+`llama-server` build, and promotion of the Parakeet candidate to a locked
+artifact.
