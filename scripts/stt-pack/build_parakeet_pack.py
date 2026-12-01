@@ -496,14 +496,27 @@ def build(args):
 def _finalize_pack(pack, lock):
     """Write SHA256SUMS from the allowed inventory, then verify before publishing.
 
-    Rows are generated only for canonical allowed paths (never from a stray file
-    discovered on disk), and each path is resolved and containment-checked
-    before it is hashed. After the manifest is written, verify_pack() runs so a
-    cached stray file or a leftover .part (even under the allowed NOTICES/ prefix)
-    fails the build before "Published" is printed; a clean pack still passes.
+    Rows are generated only for canonical allowed paths plus containment-checked
+    supplemental NOTICES/ files (never from a stray file elsewhere discovered on
+    disk), and each path is resolved and containment-checked before it is hashed.
+    A cached pack with a valid supplemental notice therefore rebuilds cleanly,
+    while a leftover .part (even under the allowed NOTICES/ prefix) is still
+    rejected: it is never added to the manifest and verify_pack() fails the build
+    before "Published" is printed.
     """
     lines = []
-    for rel in sorted(canonical_allowed(lock)):
+    rels = set(canonical_allowed(lock))
+    # Supplemental notices ship under the allowed NOTICES/ prefix but are not in
+    # the fixed inventory. Include every real (non-.part) file there so a cached
+    # pack with a valid supplemental notice verifies; .part files are skipped and
+    # later rejected by verify_pack()'s missing-row check.
+    notices = pack / "NOTICES"
+    if notices.is_dir():
+        for path in sorted(notices.rglob("*")):
+            if not path.is_file() or path.name.endswith(".part"):
+                continue
+            rels.add(path.relative_to(pack).as_posix())
+    for rel in sorted(rels):
         if rel == "SHA256SUMS":
             # SHA256SUMS is the manifest itself; it needs no row of its own.
             continue

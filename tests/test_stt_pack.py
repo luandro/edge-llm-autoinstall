@@ -916,12 +916,20 @@ class TestFinalizePackPublication(unittest.TestCase):
         (pack / "NOTICES").mkdir(parents=True, exist_ok=True)
         (pack / "NOTICES" / "leftover.part").write_bytes(b"partial")
 
+    @staticmethod
+    def _m_notices_extra(pack):
+        # A valid supplemental notice under NOTICES/ must be folded into
+        # SHA256SUMS so a cached pack with it rebuilds and verifies cleanly.
+        (pack / "NOTICES").mkdir(parents=True, exist_ok=True)
+        (pack / "NOTICES" / "SUPPLEMENT.txt").write_text("supplemental\n", encoding="utf-8")
+
     def test_only_clean_pack_prints_published(self):
         table = [
             ("clean", None, True),
             ("stray", self._m_stray, False),
             ("model_part", self._m_model_part, False),
             ("notices_part", self._m_notices_part, False),
+            ("notices_extra", self._m_notices_extra, True),
         ]
         for name, mutate, publishes in table:
             with self.subTest(case=name):
@@ -973,12 +981,15 @@ class TestVerifierContainment(unittest.TestCase):
         orig_th, orig_tg = transcribe_mod.sha256_file, transcribe_mod.git_blob_sha1
 
         def spy_rt(path, *a, **k):
-            accessed.append(str(path))
+            # Record the resolved path actually accessed, not the bare argument:
+            # a bare-filename comparison can pass even when the external file's
+            # content was read through a symlink or a full path.
+            accessed.append(str(Path(path).resolve()))
             return orig_rt(path, *a, **k)
 
         def wrap(orig):
             def inner(path):
-                accessed.append(str(path))
+                accessed.append(str(Path(path).resolve()))
                 return orig(path)
             return inner
 
@@ -989,7 +1000,11 @@ class TestVerifierContainment(unittest.TestCase):
                 unittest.mock.patch.object(transcribe_mod, "git_blob_sha1", wrap(orig_tg)):
             builder_rejected = self._expect_exit(lambda: build_mod.verify_pack(fx.pack, fx.lock))
             runner_rejected = self._expect_exit(lambda: transcribe_mod.verify_pack())
-        return builder_rejected, runner_rejected, accessed, marker
+        # Resolve the external marker to the exact path the verifier would have
+        # to read to accept the planted bytes; the spy records resolved paths so
+        # this comparison proves rejection happened before any content access.
+        marker_resolved = str((root / marker).resolve())
+        return builder_rejected, runner_rejected, accessed, marker_resolved
 
     def _assert_case(self, mutate):
         builder_rejected, runner_rejected, accessed, marker = self._run_case(mutate)
