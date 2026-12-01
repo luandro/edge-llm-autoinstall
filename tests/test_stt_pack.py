@@ -159,6 +159,50 @@ class TestStagingRejection(unittest.TestCase):
         staging.mkdir()
         self.assertEqual(build_mod.refuse_unsafe_staging(staging), staging.resolve())
 
+    def test_symlinked_pack_dir_into_repo_refused(self):
+        # A staging dir that passes refuse_unsafe_staging but whose pack dir is a
+        # symlink into the repository must be refused before any write.
+        staging = self.root / "staging"
+        staging.mkdir()
+        link = staging / build_mod.PACK_NAME
+        link.symlink_to(REPO, target_is_directory=True)
+        with self.assertRaises(SystemExit) as ctx:
+            build_mod.refuse_unsafe_outputs(link, build_mod.load_lock())
+        self.assertIn("symlinked output component", str(ctx.exception))
+
+    def test_symlinked_subdir_into_repo_refused(self):
+        # A symlinked output subdirectory (model/) pointing into the repo must be
+        # refused even when the pack dir itself is a real directory.
+        staging = self.root / "staging"
+        pack = staging / build_mod.PACK_NAME
+        (pack / "run").mkdir(parents=True)
+        (pack / "NOTICES").mkdir()
+        (pack / "model").symlink_to(REPO, target_is_directory=True)
+        with self.assertRaises(SystemExit) as ctx:
+            build_mod.refuse_unsafe_outputs(pack, build_mod.load_lock())
+        self.assertIn("symlinked output component", str(ctx.exception))
+
+    def test_symlinked_subdir_into_frozen_kit_refused(self):
+        # A symlinked wheels/ target resolving into the frozen kit must be
+        # refused even though the symlink path itself is outside the kit.
+        staging = self.root / "staging"
+        pack = staging / build_mod.PACK_NAME
+        (pack / "model").mkdir(parents=True)
+        (pack / "run").mkdir()
+        (pack / "NOTICES").mkdir()
+        (pack / "wheels").symlink_to(build_mod.FROZEN_KIT, target_is_directory=True)
+        with self.assertRaises(SystemExit) as ctx:
+            build_mod.refuse_unsafe_outputs(pack, build_mod.load_lock())
+        self.assertIn("symlinked output component", str(ctx.exception))
+
+    def test_clean_pack_outputs_accepted(self):
+        # A real (non-symlink) pack tree outside protected locations passes.
+        staging = self.root / "staging"
+        pack = staging / build_mod.PACK_NAME
+        for sub in ("model", "run", "NOTICES", "wheels/x86_64/cp311"):
+            (pack / sub).mkdir(parents=True)
+        self.assertIsNone(build_mod.refuse_unsafe_outputs(pack, build_mod.load_lock()))
+
 
 class TestGitBlob(unittest.TestCase):
     def setUp(self):
@@ -402,6 +446,29 @@ class TestBuildVerifyOnly(unittest.TestCase):
         with self.assertRaises(SystemExit) as ctx:
             self._verify()
         self.assertIn("sha256sums row", (self.last_out + str(ctx.exception)).lower())
+
+    def test_missing_run_transcribe_file_and_row_rejected(self):
+        # Review blocker: removing run/transcribe.py AND its checksum row must
+        # fail closed. The fixed runtime outputs are required to exist and be
+        # listed independently of what is discovered on disk.
+        (self.fx.pack / "run" / "transcribe.py").unlink()
+        kept = [ln for ln in (self.fx.pack / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+                if "run/transcribe.py" not in ln]
+        (self.fx.pack / "SHA256SUMS").write_text("\n".join(kept) + "\n", encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx:
+            self._verify()
+        self.assertIn("missing", (self.last_out + str(ctx.exception)).lower())
+
+    def test_missing_pack_json_file_and_row_rejected(self):
+        # PACK.json is a fixed runtime output too: removing the file AND its row
+        # must fail closed rather than report success.
+        (self.fx.pack / "PACK.json").unlink()
+        kept = [ln for ln in (self.fx.pack / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+                if "PACK.json" not in ln]
+        (self.fx.pack / "SHA256SUMS").write_text("\n".join(kept) + "\n", encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx:
+            self._verify()
+        self.assertIn("missing", (self.last_out + str(ctx.exception)).lower())
 
     def test_missing_notices_row_rejected(self):
         # A NOTICES file is a fixed output: dropping its row must fail closed.

@@ -235,6 +235,48 @@ def refuse_unsafe_staging(staging):
     return resolved
 
 
+def _refuse_protected_destination(label, path):
+    """Reject a resolved output destination inside a protected tree.
+
+    A symlinked pack dir or output component (model/, wheels/**, run/,
+    NOTICES/) that points into the frozen kit, a prepared USB, or the repo
+    would let subsequent writes follow the link into the protected tree even
+    though the staging dir itself passed refuse_unsafe_staging. Resolve every
+    destination and re-check it against the protected locations.
+    """
+    resolved = path.resolve()
+    if is_within(FROZEN_KIT, resolved) or is_within(resolved, FROZEN_KIT):
+        fail(f"refuse to write {label} into the frozen kit: {resolved}")
+    if is_within(ROOT, resolved):
+        fail(f"refuse to write {label} inside the repository: {resolved}")
+    for candidate in [resolved] + list(resolved.parents):
+        if (candidate / ".edge-llm-usb-v1").is_file():
+            fail(f"refuse to write {label} into a prepared USB: {candidate}")
+        if (candidate / "edge-llm-usb" / ".edge-llm-usb-v1").is_file():
+            fail(f"refuse to write {label} into a prepared USB: {candidate / 'edge-llm-usb'}")
+    return resolved
+
+
+def refuse_unsafe_outputs(pack, lock):
+    """Validate the pack dir and every output component before any write.
+
+    Resolves the pack directory and each output subdirectory (model/, the
+    per-target wheels/ tree, run/, NOTICES/) with realpath and rejects any that
+    resolves into the frozen kit, a prepared USB, or the repository. A symlink
+    component is refused outright: even one pointing at a safe location today
+    could be retargeted, and following it would let writes escape the pack.
+    """
+    components = [pack, pack / "model", pack / "wheels", pack / "run", pack / "NOTICES"]
+    for wheel in lock["wheels"]:
+        for arch, py in wheel_target_dir(pack, wheel):
+            components.append(pack / "wheels" / arch / py)
+    for component in components:
+        # Refuse a symlinked component outright, before resolving it.
+        if component.is_symlink():
+            fail(f"refuse symlinked output component: {component}")
+        _refuse_protected_destination(str(component), component)
+
+
 def safe_publish_text(dest, text):
     """Write text to dest via a sibling temp file then atomic rename."""
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -306,6 +348,11 @@ def build(args):
         return
     staging = refuse_unsafe_staging(staging)
     pack = staging / PACK_NAME
+    # Validate the pack dir and every output component before creating or
+    # overwriting anything: a symlinked pack dir or subdir (model/, wheels/**,
+    # run/, NOTICES/) pointing into a protected tree must be refused here, not
+    # discovered only after writes have followed the link.
+    refuse_unsafe_outputs(pack, lock)
     if args.dry_run:
         total = sum(f["bytes"] for f in lock["files"])
         wheels = sum(w["bytes"] for w in lock["wheels"])
@@ -446,6 +493,19 @@ def verify_pack(pack, lock):
     for rel in expected:
         if rel not in recorded:
             print(f"MISSING SHA256SUMS ROW {rel}")
+            problems += 1
+
+    # 3b) The fixed runtime outputs (PACK.json, run/transcribe.py, NOTICES/*)
+    #     must exist AND carry a checksum row independently of what is discovered
+    #     on disk. Steps 1 and 6 only check fixed outputs that happen to be
+    #     present, so removing run/transcribe.py AND its row would otherwise let
+    #     --verify-only report success. Require every fixed output present here.
+    for rel in FIXED_OUTPUT_FILES:
+        if rel == "SHA256SUMS":
+            # SHA256SUMS is the manifest itself; it needs no row of its own.
+            continue
+        if not (pack / rel).is_file():
+            print(f"MISSING {rel}")
             problems += 1
 
     for rel, (size, kind, digest) in expected.items():
