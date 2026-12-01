@@ -1609,9 +1609,21 @@ def cmd_device_plan(args):
     total = 0
     for aid in unique:
         total += index[aid][1]["bytes"]
-    print(f"device {args.device}: {len(unique)} unique artifacts, {total} bytes")
+    print(f"device {args.device}: {len(unique)} unique artifacts, {total} known artifact bytes")
     for aid in unique:
         print(f"  {aid}: {index[aid][1]['bytes']} bytes")
+    # Referenced research-only candidates are never on the kit and have no known
+    # size; list them separately so the total above is not mistaken for the full
+    # install footprint (the primary STT model is such a candidate).
+    cand_ids = []
+    for role in DEVICE_ROLES:
+        for aid in dev["roles"][role]:
+            if index[aid][0] == "candidate" and aid not in cand_ids:
+                cand_ids.append(aid)
+    if cand_ids:
+        print("referenced research candidates (not on kit, unknown size, excluded from total):")
+        for aid in cand_ids:
+            print(f"  {aid}: unknown bytes")
     return 0
 
 

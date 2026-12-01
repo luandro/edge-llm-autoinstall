@@ -77,6 +77,18 @@ class TestDeviceProfilesValid(unittest.TestCase):
                 self.assertEqual(code, 0, out + err)
                 self.assertIn(f"device {did}:", out)
 
+    def test_plan_lists_referenced_candidates_separately(self):
+        # The primary STT model is a research-only candidate (unknown size); it
+        # must be listed separately and the artifact total relabeled so the sum
+        # is not mistaken for the full install footprint.
+        code, out, err = run_cli("device-plan", "--device", "pi5-4gb",
+                                 "--manifest", str(MANIFEST),
+                                 "--profiles", str(PROFILES))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("known artifact bytes", out)
+        self.assertIn("referenced research candidates", out)
+        self.assertIn("parakeet-tdt-ptbr-30s-int8: unknown bytes", out)
+
 
 class TestDeviceProfilesRejections(unittest.TestCase):
     def setUp(self):
@@ -362,9 +374,10 @@ class TestDevicePlan(unittest.TestCase):
                                          "--profiles", str(PROFILES))
                 self.assertEqual(code, 0, out + err)
                 self.assertIn(f"device {did}: {len(unique)} unique artifacts, "
-                              f"{expected} bytes", out)
-                # The candidate (parakeet) never enters the total.
-                self.assertNotIn("parakeet", out)
+                              f"{expected} known artifact bytes", out)
+                # The candidate (parakeet) is listed separately with unknown size
+                # and never enters the known-artifact total.
+                self.assertIn("parakeet-tdt-ptbr-30s-int8: unknown bytes", out)
 
     def test_shared_artifact_counted_once(self):
         # qwen35-08b-q4 appears as alt_llm_a on pi5 and tier2_llm on nuc; a
