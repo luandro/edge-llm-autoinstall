@@ -277,14 +277,21 @@ def _output_paths(pack, lock):
     for entry in lock["files"]:
         files.append(pack / "model" / entry["name"])
     arches = []
+    targets = []
     for wheel in lock["wheels"]:
         for arch, py in wheel_target_dir(pack, wheel):
             if arch not in arches:
                 arches.append(arch)
-            files.append(pack / "wheels" / arch / py / wheel["filename"])
+            target = pack / "wheels" / arch / py
+            if target not in targets:
+                targets.append(target)
+            files.append(target / wheel["filename"])
     # Each intermediate wheels/<arch> parent is its own write component.
     for arch in arches:
         dirs.append(pack / "wheels" / arch)
+    # Each wheels/<arch>/<py> per-target dir is also a write component: a
+    # symlink here would let the wheel and its .part writes escape the pack.
+    dirs.extend(targets)
     files.append(pack / "run" / "transcribe.py")
     files.append(pack / "NOTICES" / "ATTRIBUTION.txt")
     files.append(pack / "PACK.json")

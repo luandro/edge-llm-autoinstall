@@ -222,6 +222,19 @@ class TestStagingRejection(unittest.TestCase):
             build_mod.refuse_unsafe_outputs(pack, build_mod.load_lock())
         self.assertIn("symlinked output component", str(ctx.exception))
 
+    def test_symlinked_wheels_arch_py_target_refused(self):
+        # Review (opus+sol): wheels/<arch>/<py> was added to the write surface
+        # for wheel + .part files but not to the validated dirs. A symlink at
+        # wheels/<arch>/<py> must be refused before any wheel write escapes.
+        pack = self._base_pack()
+        (pack / "wheels" / "x86_64" / "cp311").rmdir()
+        (pack / "wheels" / "x86_64").rmdir()
+        (pack / "wheels" / "x86_64").mkdir()
+        (pack / "wheels" / "x86_64" / "cp311").symlink_to(REPO, target_is_directory=True)
+        with self.assertRaises(SystemExit) as ctx:
+            build_mod.refuse_unsafe_outputs(pack, build_mod.load_lock())
+        self.assertIn("symlinked output component", str(ctx.exception))
+
     def test_symlinked_model_file_refused(self):
         # Review (opus): file paths inside the dirs were never checked. A
         # symlink at a model file path must be refused before fetch_file writes.
