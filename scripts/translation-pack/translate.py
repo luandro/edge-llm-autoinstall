@@ -28,8 +28,10 @@ WHEELS = PACK / "wheels"
 # Keywords that a correct pt-BR translation of the synthetic sample should contain.
 PT_KEYWORDS = ("reunião", "sexta", "nove")
 TARGET_TOKEN = ">>pob<<"
-# Any leading Marian target tag, e.g. >>por<<, >>pob<<, >>xxx<<.
-LEADING_TAG = re.compile(r"^>>[^>]+<<")
+# Any Marian target tag anywhere in a segment, e.g. >>por<<, >>pob<<, >>xxx<<.
+# The runner refuses a user-supplied tag ANYWHERE before encoding, and rejects
+# any tag remaining in the decoded output.
+ANY_TAG = re.compile(r">>[^>]+<<")
 # Fixed builder outputs that ship inside the pack besides the locked model/wheel
 # inventory. Mirrors build_translation_pack.FIXED_OUTPUT_FILES/PREFIXES.
 FIXED_OUTPUT_FILES = ("PACK.json", "SHA256SUMS", "run/translate.py",
@@ -294,9 +296,13 @@ def _assert_vocab_has_target():
 
 
 def _encode(segment, sp):
-    """Encode a TRIMMED segment, refusing any leading Marian tag BEFORE encoding."""
+    """Encode a TRIMMED segment, refusing ANY Marian target tag before encoding.
+
+    The tag may appear anywhere in the segment (not only as a prefix): a hidden
+    >>por<< mid-sentence must be refused just like a leading one.
+    """
     text = segment.strip()
-    if LEADING_TAG.match(text):
+    if ANY_TAG.search(text):
         fail(f"refuse user-supplied target tag in segment: {text!r}")
     pieces = sp.encode(text, out_type=str)
     if len(pieces) > SOURCE_PIECE_CAP:
@@ -304,28 +310,41 @@ def _encode(segment, sp):
     return pieces
 
 
-def _translate_batch(translator, sp, batch):
-    """Encode a batch -> one >>pob<< + pieces + </s> each -> translate_batch once."""
+def _translate_batch(translator, src_sp, tgt_sp, batch):
+    """Encode a batch -> one >>pob<< + pieces + </s> each -> translate_batch once.
+
+    CTranslate2's ``translate_batch`` returns a LIST of ``TranslationResult``
+    objects (not dicts); the best beam's target token strings are
+    ``result.hypotheses[0]``. Decoding MUST use the TARGET sentencepiece model
+    (``tgt_sp``), never the source one. ``max_decoding_length`` is pinned to the
+    model ceiling so long outputs are never silently truncated; a result that
+    reaches the ceiling is treated as a likely truncation and fails closed.
+    """
     finals = []
     for segment in batch:
-        pieces = _encode(segment, sp)
+        pieces = _encode(segment, src_sp)
         final = [TARGET_TOKEN] + pieces + ["</s>"]
         if len(final) > MODEL_TOKEN_CEILING:
             fail(f"final token sequence {len(final)} exceeds the {MODEL_TOKEN_CEILING} ceiling")
         finals.append(final)
-    results = translator.translate_batch(finals, beam_size=4, max_input_length=0)
+    results = translator.translate_batch(
+        finals, beam_size=4, max_input_length=0, max_decoding_length=MODEL_TOKEN_CEILING)
     decoded_batch = []
     for result in results:
-        decoded = sp.decode(result[0]["tokens"])
-        if LEADING_TAG.match(decoded.strip()):
+        target_tokens = result.hypotheses[0]
+        decoded = tgt_sp.decode(target_tokens)
+        if len(target_tokens) >= MODEL_TOKEN_CEILING:
+            fail(f"decoded target reached the {MODEL_TOKEN_CEILING}-token ceiling; "
+                 "treating as truncated (fail closed)")
+        if ANY_TAG.search(decoded):
             fail(f"refuse output still carrying a target tag: {decoded!r}")
         decoded_batch.append(decoded)
     return decoded_batch
 
 
-def _translate_segment(translator, sp, segment):
+def _translate_segment(translator, src_sp, tgt_sp, segment):
     """Single-segment convenience wrapper around the batched path."""
-    return _translate_batch(translator, sp, [segment])[0]
+    return _translate_batch(translator, src_sp, tgt_sp, [segment])[0]
 
 
 def _split_segments(text):
@@ -344,17 +363,19 @@ def translate_text(text, threads):
     import ctranslate2  # noqa: E402  (import after sys.path is set)
     import sentencepiece  # noqa: E402
 
-    sp = sentencepiece.SentencePieceProcessor()
-    sp.Load(os.path.join(str(MODEL_DIR), "source.spm"))
+    src_sp = sentencepiece.SentencePieceProcessor()
+    src_sp.Load(os.path.join(str(MODEL_DIR), "source.spm"))
+    tgt_sp = sentencepiece.SentencePieceProcessor()
+    tgt_sp.Load(os.path.join(str(MODEL_DIR), "target.spm"))
     translator = ctranslate2.Translator(
         str(MODEL_DIR), device="cpu", compute_type="int8", intra_threads=threads)
 
     segments = _split_segments(text)
     outputs = []
     # Bounded batches of <= BATCH_MAX segments translated together; never
-    # truncate a segment (C11).
+    # truncate a segment (C11). Encode with the SOURCE spm, decode with TARGET.
     for batch in _batches(segments):
-        outputs.extend(_translate_batch(translator, sp, batch))
+        outputs.extend(_translate_batch(translator, src_sp, tgt_sp, batch))
     return outputs
 
 

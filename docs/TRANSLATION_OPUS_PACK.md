@@ -59,6 +59,26 @@ contra o lock antes de mover para `pack/model/`. O script recusa escrever no kit
 congelado, em qualquer USB preparado ou dentro do repositório, e recusa rodar
 como root.
 
+#### Transição BOOTSTRAP → PINNED (obrigatória)
+
+O lock versionado (`scripts/translation-pack/opus-mt-en-ptbr-ct2-int8.lock.json`)
+nasce **BOOTSTRAP**: a imagem do conversor, os nove hashes de `source_files[]` e
+os três `digest`/`bytes` gerados (`model.bin`, `config.json`,
+`shared_vocabulary.json`) são `null`. Nesse estado `--yes` **falha por
+design** — um checkout limpo não consegue publicar até o lock ser pinado. A
+sequência do operador é:
+
+1. Pinar `converter.image` (`name@sha256:<64hex>`), os nove `source_files[]`
+   (bytes + sha256/git_blob_sha1, incluindo `README.md`) e as rodas de
+   build/runtime.
+2. Rodar `--reference-convert` (agora com lock BOOTSTRAP válido) e **copiar os
+   `generated digests` impressos** (`bytes=`/`sha256=`) para os três arquivos
+   gerados no lock, tornando-o **PINNED**.
+3. Commitar o lock PINNED. Só então `--yes` constrói e publica.
+
+Ou seja: `--reference-convert` imprime os pins; o operador os grava no lock e
+commita; `--yes` só funciona depois dessa transição para PINNED.
+
 ### Comparador (gow-solucoes)
 
 `gow-solucoes/opus-mt-en-pt-ct2` é registrado **apenas** como candidato
@@ -70,7 +90,8 @@ resposta é apenas registrada. Nada no build do pacote baixa do gow-solucoes.
 
 ```bash
 bash scripts/translation-pack/rehearse-translation.sh \
-  --pack /tmp/tp/opus-mt-en-ptbr-ct2-int8
+  --pack /tmp/tp/opus-mt-en-ptbr-ct2-int8 \
+  --kit /home/luandro/edge-workshop-kit-archive/edge-llm-usb
 ```
 
 Roda `run/translate.py` em `edge-usb-rehearsal:amd64` com `--network none`, pacote

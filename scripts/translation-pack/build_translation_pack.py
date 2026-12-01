@@ -270,6 +270,12 @@ def load_lock():
     if state == "pinned":
         if not image:
             fail("pinned lock must record converter.image")
+        by_name = {e.get("name"): e for e in data.get("source_files", [])}
+        # A PINNED lock must carry the COMPLETE nine-file source inventory
+        # (including README.md); a partial inventory cannot reproduce the pack.
+        for name in SOURCE_INPUTS:
+            if name not in by_name:
+                fail(f"pinned lock missing source file {name}")
         for entry in data.get("source_files", []):
             if entry.get("bytes") is None or not entry.get("sha256") and not entry.get("git_blob_sha1"):
                 fail(f"pinned lock source file {entry.get('name')} missing bytes+digest")
@@ -491,10 +497,14 @@ def fetch_file(url, dest, expected_bytes, expected_hash, kind):
     if kind == "sha256":
         actual = sha256_file(partial)
         if actual != expected_hash:
+            # Discard the rejected .part so a later run cannot mistake it for a
+            # resumable partial of the correct file.
+            partial.unlink()
             fail(f"sha256 mismatch for {dest.name}")
     elif kind == "gitblob":
         actual = git_blob_sha1(partial)
         if actual != expected_hash:
+            partial.unlink()
             fail(f"git-blob sha1 mismatch for {dest.name}")
     else:
         actual = sha256_file(partial)
@@ -776,6 +786,73 @@ def reference_convert(args, lock, pack, staging):
         shutil.rmtree(convert_tmp, ignore_errors=True)
 
 
+def _populate_pack(args, lock, pack, staging):
+    """Fill a fresh pack dir: convert, ship runner/notices, write PACK.json, verify.
+
+    Writes ONLY into ``pack`` (a temp sibling during a real build); the caller
+    swaps it into place only after this returns without raising.
+    """
+    convert(args, lock, pack, staging)
+
+    # Ship the offline runner and the notices.
+    run_dir = pack / "run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(Path(__file__).resolve().parent / "translate.py", run_dir / "translate.py")
+    notices = pack / "NOTICES"
+    notices.mkdir(parents=True, exist_ok=True)
+    safe_publish_text(notices / "ATTRIBUTION.txt", attribution_text(lock))
+    safe_publish_text(notices / "UPSTREAM-README.md", (pack.parent / ".opus-mt-cache" / "source" / "README.md").read_text(encoding="utf-8"))
+
+    pack_json = {
+        "schema": SCHEMA,
+        "id": lock["id"],
+        "repo": lock["repo"],
+        "revision": lock["revision"],
+        "model_type": lock["model_type"],
+        "quantization": lock["quantization"],
+        "direction": lock["direction"],
+        "license": lock["license"],
+        "source_files": lock["source_files"],
+        "converter": lock["converter"],
+        "files": canonical_inventory(lock),
+        "wheels": lock["wheels"],
+    }
+    safe_publish_text(pack / "PACK.json", json.dumps(pack_json, indent=2) + "\n")
+
+    for problem in pack_json_problems(pack, lock):
+        fail(f"PACK.json does not match lock: {problem}")
+
+    _finalize_pack(pack, lock)
+
+
+def _swap_into_place(pack, tmp_pack, staging):
+    """Atomically move tmp_pack into pack, preserving the previous pack on failure.
+
+    The old pack (if any) is moved aside to a sibling backup, the freshly built
+    and verified temp is renamed into place, then the backup is removed. If the
+    final rename fails, the previous pack is restored. Either way the temp is
+    gone; on success only the new pack remains.
+    """
+    pid = os.getpid()
+    backup = staging / f".{PACK_NAME}.bak-{pid}"
+    had_prev = pack.exists()
+    if had_prev:
+        if backup.exists():
+            if backup.is_dir() and not backup.is_symlink():
+                shutil.rmtree(backup)
+            else:
+                backup.unlink()
+        os.replace(pack, backup)
+    try:
+        os.replace(tmp_pack, pack)
+    except OSError:
+        if had_prev and backup.exists() and not pack.exists():
+            os.replace(backup, pack)
+        raise
+    if had_prev:
+        shutil.rmtree(backup, ignore_errors=True)
+
+
 def build(args):
     lock = load_lock()
     staging = Path(args.staging)
@@ -820,37 +897,23 @@ def build(args):
     if free < need:
         fail(f"low free space: {free} < {need}; keep ~6 GB headroom")
 
-    convert(args, lock, pack, staging)
+    # Atomic rebuild: build into a temp sibling dir and swap into pack/ only
+    # after _populate_pack (which ends in _finalize_pack/verify_pack) succeeds.
+    # On any failure the previous pack (or none) is left intact and the temp is
+    # cleaned up; a half-written pack is never exposed at pack/.
+    tmp_pack = staging / f".{PACK_NAME}.tmp-{os.getpid()}"
+    if tmp_pack.is_symlink():
+        fail(f"refuse symlinked temp pack component: {tmp_pack}")
+    if tmp_pack.exists():
+        shutil.rmtree(tmp_pack)
+    tmp_pack.mkdir(parents=True)
+    refuse_unsafe_outputs(tmp_pack, lock)
+    try:
+        _populate_pack(args, lock, tmp_pack, staging)
+        _swap_into_place(pack, tmp_pack, staging)
+    finally:
+        shutil.rmtree(tmp_pack, ignore_errors=True)
 
-    # Ship the offline runner and the notices.
-    run_dir = pack / "run"
-    run_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(Path(__file__).resolve().parent / "translate.py", run_dir / "translate.py")
-    notices = pack / "NOTICES"
-    notices.mkdir(parents=True, exist_ok=True)
-    safe_publish_text(notices / "ATTRIBUTION.txt", attribution_text(lock))
-    safe_publish_text(notices / "UPSTREAM-README.md", (pack.parent / ".opus-mt-cache" / "source" / "README.md").read_text(encoding="utf-8"))
-
-    pack_json = {
-        "schema": SCHEMA,
-        "id": lock["id"],
-        "repo": lock["repo"],
-        "revision": lock["revision"],
-        "model_type": lock["model_type"],
-        "quantization": lock["quantization"],
-        "direction": lock["direction"],
-        "license": lock["license"],
-        "source_files": lock["source_files"],
-        "converter": lock["converter"],
-        "files": canonical_inventory(lock),
-        "wheels": lock["wheels"],
-    }
-    safe_publish_text(pack / "PACK.json", json.dumps(pack_json, indent=2) + "\n")
-
-    for problem in pack_json_problems(pack, lock):
-        fail(f"PACK.json does not match lock: {problem}")
-
-    _finalize_pack(pack, lock)
     print(f"Published {PACK_NAME} at {pack}.")
     print(f"To verify offline: python3 {Path(__file__).name} --staging '{staging}' --verify-only")
 

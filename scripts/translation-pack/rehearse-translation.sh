@@ -30,6 +30,10 @@ samples="$kit/samples"
 samples="$(realpath -e -- "$samples")"
 [[ -f "$samples/SHA256SUMS" ]] || { echo "No sample checksums at $samples" >&2; exit 1; }
 ( cd "$samples" && sha256sum --strict -c SHA256SUMS >/dev/null )
+# REFERENCES.txt must itself be pinned by a SHA256SUMS row (not merely some
+# other sample); otherwise the EN/PT references are unverified. Fail before docker.
+grep -qE '(^|[[:space:]])REFERENCES\.txt$' "$samples/SHA256SUMS" \
+  || { echo "No SHA256SUMS row for REFERENCES.txt at $samples" >&2; exit 1; }
 
 # Exactly one nonempty EN: line must exist before docker is invoked. The text
 # after "EN:" must be non-whitespace (an empty EN: line is rejected).

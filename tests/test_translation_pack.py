@@ -327,6 +327,7 @@ class TestLock(unittest.TestCase):
     def _base(self):
         return {
             "schema": "edge-llm-translation-pack/1",
+            "id": "opus-mt-en-ptbr-ct2-int8",
             "revision": "9f2863d807ecf91a374bdbecb8d01e402e90622e",
             "direction": {"source": "en", "target": "pt-BR", "target_token": ">>pob<<"},
             "converter": {"image": "python:3.12-slim@sha256:" + "a" * 64, "build_wheels": []},
@@ -361,9 +362,22 @@ class TestLock(unittest.TestCase):
             self._load(d)
 
     def test_bootstrap_ok(self):
+        # Actually exercise load_lock(): the fixture now carries an id, so the
+        # BOOTSTRAP acceptance path runs through the real loader.
         d = self._base()
-        self.assertEqual(self._load(d)["id"] if "id" in d else "opus-mt-en-ptbr-ct2-int8",
-                         "opus-mt-en-ptbr-ct2-int8")
+        self.assertEqual(self._load(d)["id"], "opus-mt-en-ptbr-ct2-int8")
+
+    def test_pinned_missing_readme_rejected(self):
+        # A PINNED lock must carry the complete nine-file source inventory.
+        d = self._base()
+        for e in d["files"]:
+            if e["name"] in build_mod.GENERATED_OUTPUTS:
+                e["bytes"] = 10; e["digest"] = "b" * 64
+        d["source_files"] = [{"name": n, "bytes": 1, "sha256": "c" * 64}
+                             for n in build_mod.SOURCE_INPUTS if n != "README.md"]
+        with self.assertRaises(SystemExit) as ctx:
+            self._load(d)
+        self.assertIn("README.md", str(ctx.exception))
 
     def test_wheel_missing_sha256_pinned_rejected(self):
         d = self._base()
@@ -951,12 +965,12 @@ class TestFinalizePackPublication(unittest.TestCase):
         staging = root / "staging"
         staging.mkdir()
         lock = self._full_lock(fx)
-        if mutate is not None:
-            mutate(staging / build_mod.PACK_NAME, fx)
         args = build_mod.argparse.Namespace(
             staging=str(staging), dry_run=False, verify_only=False, yes=True, reference_convert=False)
 
         def fake_convert(args, lock, pack, staging):
+            # `pack` is the fresh temp build dir; mutate it here so a dirty build
+            # is caught by _finalize_pack/verify_pack before the atomic swap.
             model_dir = pack / "model"
             model_dir.mkdir(parents=True, exist_ok=True)
             for name, data in fx.model_bytes.items():
@@ -969,6 +983,8 @@ class TestFinalizePackPublication(unittest.TestCase):
             cache_source = pack.parent / ".opus-mt-cache" / "source"
             cache_source.mkdir(parents=True, exist_ok=True)
             (cache_source / "README.md").write_text("upstream\n", encoding="utf-8")
+            if mutate is not None:
+                mutate(pack, fx)
 
         buf = io.StringIO()
         err = None
@@ -1018,6 +1034,87 @@ class TestFinalizePackPublication(unittest.TestCase):
                 out, err = self._build_case(mutate)
                 self.assertEqual("Published" in out, publishes, out)
                 self.assertEqual(err is None, publishes, out + str(err))
+
+    def test_failed_rebuild_leaves_prior_pack_intact(self):
+        # A forced mid-build failure must leave the previous pack intact (and
+        # verifying), with no temp/backup dirs left behind.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        staging = Path(tmp.name) / "staging"
+        staging.mkdir()
+        fx = PackFixture(staging)  # a valid prior pack at staging/PACK_NAME
+        lock = fx.lock
+        pack = staging / build_mod.PACK_NAME
+        args = build_mod.argparse.Namespace(
+            staging=str(staging), dry_run=False, verify_only=False, yes=True,
+            reference_convert=False)
+
+        def boom(args, lock, pack, staging):
+            raise SystemExit("mid-build failure")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            with unittest.mock.patch.object(build_mod, "load_lock", lambda: lock), \
+                    unittest.mock.patch.object(build_mod, "convert", boom), \
+                    unittest.mock.patch.object(
+                        build_mod.shutil, "disk_usage",
+                        lambda p: type("D", (), {"free": 10 ** 12})()), \
+                    unittest.mock.patch.object(build_mod.os, "geteuid", lambda: 1):
+                with self.assertRaises(SystemExit):
+                    build_mod.build(args)
+        # The prior pack is untouched and still verifies offline.
+        with contextlib.redirect_stdout(io.StringIO()):
+            build_mod.verify_pack(pack, lock)
+        leftovers = [p.name for p in staging.iterdir()
+                     if p.name.startswith("." + build_mod.PACK_NAME)]
+        self.assertEqual(leftovers, [])
+        self.assertNotIn("Published", buf.getvalue())
+
+    def test_clean_build_publishes_and_swaps(self):
+        # A clean build publishes the new pack atomically and leaves no
+        # temp/backup sibling dirs behind.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        staging = Path(tmp.name) / "staging"
+        staging.mkdir()
+        fx = PackFixture(Path(tmp.name))  # source of lock/model bytes (elsewhere)
+        lock = fx.lock
+        pack = staging / build_mod.PACK_NAME
+        args = build_mod.argparse.Namespace(
+            staging=str(staging), dry_run=False, verify_only=False, yes=True,
+            reference_convert=False)
+
+        def fake_convert(args, lock, pack, staging):
+            model_dir = pack / "model"
+            model_dir.mkdir(parents=True, exist_ok=True)
+            for name, data in fx.model_bytes.items():
+                (model_dir / name).write_bytes(data)
+            for name, data in fx.spm_bytes.items():
+                (model_dir / name).write_bytes(data)
+            wheel_dir = pack / "wheels" / "x86_64" / "cp311"
+            wheel_dir.mkdir(parents=True, exist_ok=True)
+            (wheel_dir / fx.lock["wheels"][0]["filename"]).write_bytes(fx.wheel_bytes)
+            cache_source = pack.parent / ".opus-mt-cache" / "source"
+            cache_source.mkdir(parents=True, exist_ok=True)
+            (cache_source / "README.md").write_text("upstream\n", encoding="utf-8")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            with unittest.mock.patch.object(build_mod, "load_lock", lambda: lock), \
+                    unittest.mock.patch.object(build_mod, "convert", fake_convert), \
+                    unittest.mock.patch.object(
+                        build_mod.shutil, "disk_usage",
+                        lambda p: type("D", (), {"free": 10 ** 12})()), \
+                    unittest.mock.patch.object(build_mod.os, "geteuid", lambda: 1):
+                build_mod.build(args)
+        self.assertIn("Published", buf.getvalue())
+        self.assertTrue(pack.is_dir())
+        # The published pack verifies offline.
+        with contextlib.redirect_stdout(io.StringIO()):
+            build_mod.verify_pack(pack, lock)
+        leftovers = [p.name for p in staging.iterdir()
+                     if p.name.startswith("." + build_mod.PACK_NAME)]
+        self.assertEqual(leftovers, [])
 
 
 class TestVerifierContainment(unittest.TestCase):
@@ -1143,12 +1240,22 @@ class FakeSP:
         return self._decode
 
 
+class FakeResult:
+    """Mimics ctranslate2.TranslationResult: .hypotheses is list[list[str]]."""
+
+    def __init__(self, tokens):
+        self.hypotheses = [list(tokens)]
+
+
 class FakeTranslator:
     def __init__(self, tokens=None):
         self._tokens = tokens or ["reunião", "sexta", "nove"]
+        self.calls = []
 
-    def translate_batch(self, batch, beam_size=None, max_input_length=None):
-        return [[{"tokens": list(self._tokens)}] for _ in batch]
+    def translate_batch(self, batch, beam_size=None, max_input_length=None,
+                        max_decoding_length=None):
+        self.calls.append((len(batch), beam_size, max_input_length, max_decoding_length))
+        return [FakeResult(self._tokens) for _ in batch]
 
 
 class TestTargetToken(unittest.TestCase):
@@ -1158,6 +1265,13 @@ class TestTargetToken(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 translate_mod._encode(f"{tag} hello", sp)
             self.assertIn("target tag", str(ctx.exception).lower())
+
+    def test_midsegment_tag_refused_pre_encode(self):
+        # A Marian tag anywhere in the segment (not only as a prefix) is refused.
+        sp = FakeSP(pieces=["x"])
+        with self.assertRaises(SystemExit) as ctx:
+            translate_mod._encode("hello >>por<< world", sp)
+        self.assertIn("target tag", str(ctx.exception).lower())
 
     def test_vocab_missing_target_fails(self):
         tmp = tempfile.TemporaryDirectory()
@@ -1178,16 +1292,40 @@ class TestTargetToken(unittest.TestCase):
     def test_output_tag_rejected(self):
         sp = FakeSP(pieces=["a"], decode_text=">>por<< something")
         with self.assertRaises(SystemExit) as ctx:
-            translate_mod._translate_segment(FakeTranslator(), sp, "hello")
+            translate_mod._translate_segment(FakeTranslator(), sp, sp, "hello")
         self.assertIn("output", str(ctx.exception).lower())
+
+    def test_decode_uses_target_processor(self):
+        # The source and target processors decode differently; the output must
+        # come from the TARGET processor, never the source one.
+        src = FakeSP(pieces=["p"], decode_text="SOURCE-DECODE")
+        tgt = FakeSP(pieces=["p"], decode_text="TARGET-DECODE")
+        out = translate_mod._translate_segment(FakeTranslator(), src, tgt, "hello")
+        self.assertEqual(out, "TARGET-DECODE")
+
+    def test_max_decoding_length_passed(self):
+        t = FakeTranslator()
+        sp = FakeSP(pieces=["p"])
+        translate_mod._translate_batch(t, sp, sp, ["a"])
+        self.assertEqual(t.calls[0][3], translate_mod.MODEL_TOKEN_CEILING)
+        self.assertEqual(t.calls[0][1], 4)   # beam_size
+        self.assertEqual(t.calls[0][2], 0)   # max_input_length
+
+    def test_truncation_fails_closed(self):
+        # A result that reaches the token ceiling is treated as truncated.
+        t = FakeTranslator(tokens=["x"] * translate_mod.MODEL_TOKEN_CEILING)
+        sp = FakeSP(pieces=["p"])
+        with self.assertRaises(SystemExit) as ctx:
+            translate_mod._translate_segment(t, sp, sp, "hello")
+        self.assertIn("truncat", str(ctx.exception).lower())
 
     def test_502_accept_at_500_reject_at_501(self):
         sp500 = FakeSP(pieces=["p"] * 500)
-        out = translate_mod._translate_segment(FakeTranslator(), sp500, "hello")
+        out = translate_mod._translate_segment(FakeTranslator(), sp500, sp500, "hello")
         self.assertEqual(out, "reunião sexta nove")
         sp501 = FakeSP(pieces=["p"] * 501)
         with self.assertRaises(SystemExit) as ctx:
-            translate_mod._translate_segment(FakeTranslator(), sp501, "hello")
+            translate_mod._translate_segment(FakeTranslator(), sp501, sp501, "hello")
         self.assertIn("cap", str(ctx.exception).lower())
 
     def test_over_512_rejected(self):
@@ -1195,11 +1333,11 @@ class TestTargetToken(unittest.TestCase):
         with unittest.mock.patch.object(translate_mod, "SOURCE_PIECE_CAP", 600):
             sp511 = FakeSP(pieces=["p"] * 511)  # final = 1 + 511 + 1 = 513
             with self.assertRaises(SystemExit) as ctx:
-                translate_mod._translate_segment(FakeTranslator(), sp511, "hello")
+                translate_mod._translate_segment(FakeTranslator(), sp511, sp511, "hello")
             self.assertIn("ceiling", str(ctx.exception).lower())
             sp510 = FakeSP(pieces=["p"] * 510)  # final = 512 -> accept
             self.assertEqual(
-                translate_mod._translate_segment(FakeTranslator(), sp510, "hello"),
+                translate_mod._translate_segment(FakeTranslator(), sp510, sp510, "hello"),
                 "reunião sexta nove")
 
     def test_batch_size_bound(self):
@@ -1350,6 +1488,16 @@ class TestRehearsalScript(unittest.TestCase):
         (self.samples / "SHA256SUMS").write_text(
             f"{sha256_bytes((self.samples / 'REFERENCES.txt').read_bytes())}  REFERENCES.txt\n",
             encoding="utf-8")
+        res = self._run(["--pack", str(self.pack), "--kit", str(self.kit)])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self._run_line(), None)
+
+    def test_missing_references_row_fails_before_docker(self):
+        # A SHA256SUMS that verifies some OTHER sample but has no REFERENCES.txt
+        # row must fail before docker (the references would be unverified).
+        (self.samples / "OTHER.txt").write_text("x", encoding="utf-8")
+        (self.samples / "SHA256SUMS").write_text(
+            f"{sha256_bytes(b'x')}  OTHER.txt\n", encoding="utf-8")
         res = self._run(["--pack", str(self.pack), "--kit", str(self.kit)])
         self.assertNotEqual(res.returncode, 0)
         self.assertEqual(self._run_line(), None)
@@ -1815,14 +1963,15 @@ class TestRunnerBatchBound(unittest.TestCase):
         calls = []
 
         class T:
-            def translate_batch(self, finals, beam_size=None, max_input_length=None):
-                calls.append((len(finals), beam_size, max_input_length))
-                return [[{"tokens": ["reunião"]}] for _ in finals]
+            def translate_batch(self, finals, beam_size=None, max_input_length=None,
+                                max_decoding_length=None):
+                calls.append((len(finals), beam_size, max_input_length, max_decoding_length))
+                return [FakeResult(["reunião"]) for _ in finals]
 
         sp = FakeSP(pieces=["p"])
-        out = translate_mod._translate_batch(T(), sp, ["a", "b", "c"])
+        out = translate_mod._translate_batch(T(), sp, sp, ["a", "b", "c"])
         self.assertEqual(len(out), 3)
-        self.assertEqual(calls, [(3, 4, 0)])
+        self.assertEqual(calls, [(3, 4, 0, translate_mod.MODEL_TOKEN_CEILING)])
 
     def test_translate_text_batches_32(self):
         # 70 segments -> batches of 32,32,6; each batch one translate_batch call.
@@ -1830,9 +1979,10 @@ class TestRunnerBatchBound(unittest.TestCase):
         sizes = []
 
         class T:
-            def translate_batch(self, finals, beam_size=None, max_input_length=None):
+            def translate_batch(self, finals, beam_size=None, max_input_length=None,
+                                max_decoding_length=None):
                 sizes.append(len(finals))
-                return [[{"tokens": ["ok"]}] for _ in finals]
+                return [FakeResult(["ok"]) for _ in finals]
 
         sp = FakeSP(pieces=["p"])
         sp.Load = lambda *a, **k: None
@@ -1884,6 +2034,36 @@ class TestExpectPtKeywords(unittest.TestCase):
         rc, out = self._run_main(["reunião", "sexta nove"])
         self.assertEqual(rc, 0)
         self.assertIn("PASS", out)
+
+
+class TestFetchFilePartCleanup(unittest.TestCase):
+    """A size-match but digest-MISMATCH must discard the rejected .part file."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.dest = self.root / "file.bin"
+
+    def _run(self, kind, expected_bytes, expected_hash, payload):
+        def fake_download(url, partial):
+            Path(partial).write_bytes(payload)
+
+        with unittest.mock.patch.object(build_mod, "download", fake_download):
+            with self.assertRaises(SystemExit):
+                build_mod.fetch_file("https://example.invalid/x", self.dest,
+                                     expected_bytes, expected_hash, kind)
+
+    def test_sha256_mismatch_discards_part(self):
+        # Same size, wrong digest -> .part removed, dest absent.
+        self._run("sha256", 10, sha256_bytes(b"Y" * 10), b"X" * 10)
+        self.assertFalse(self.dest.with_name(self.dest.name + ".part").exists())
+        self.assertFalse(self.dest.exists())
+
+    def test_gitblob_mismatch_discards_part(self):
+        self._run("gitblob", 10, git_blob_sha1_bytes(b"Y" * 10), b"X" * 10)
+        self.assertFalse(self.dest.with_name(self.dest.name + ".part").exists())
+        self.assertFalse(self.dest.exists())
 
 
 if __name__ == "__main__":
