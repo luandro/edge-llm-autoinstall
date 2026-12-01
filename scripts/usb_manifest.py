@@ -29,11 +29,13 @@ Subcommands:
                       totals, missing/mismatched/unlocked counts and a delta
                       note. Writes nothing, inside the kit or elsewhere.
   device-profiles     Validate scripts/usb-build/device-profiles.json against
-    validate          the manifest: every referenced id exists, primary/alt
-                      LLM ids are locked (non-null revision/sha256/bytes) or
-                      explicitly research-only candidates, each device's arch
-                      matches its artifacts' supported arches, context>=64000.
-                      Fails closed with clear messages.
+    validate          the manifest: every referenced id exists, every artifact
+                      is locked (non-null revision/sha256/bytes) regardless of
+                      role, the five required roles are non-empty, no unknown
+                      keys/duplicate ids/cross-role kind mismatches, and each
+                      non-standalone adapter lists its dependencies in the same
+                      role. Each device's arch matches its artifacts' arches,
+                      context>=64000. Fails closed with clear messages.
   device-plan         Print the deduplicated byte total and resolved id list
     --device <id>     for one device profile. No network.
 
@@ -90,6 +92,16 @@ PROFILES_SCHEMA = "edge-device-profiles/1"
 DEVICE_ROLES = ("primary_llm", "alt_llm_a", "alt_llm_b", "stt_primary",
                 "stt_alt", "decision_tier0_1", "tier2_llm")
 LLM_ROLES = ("primary_llm", "alt_llm_a", "alt_llm_b", "tier2_llm")
+STT_ROLES = ("stt_primary", "stt_alt")
+# The five roles that must name at least one id; decision_tier0_1 and tier2_llm
+# may be empty (no resident router on D1, Tier 2 off until an eval shows a gain).
+DEVICE_REQUIRED_ROLES = ("primary_llm", "alt_llm_a", "alt_llm_b",
+                         "stt_primary", "stt_alt")
+# Unknown keys are rejected, never silently ignored, on these three objects.
+PROFILE_ROOT_KEYS = ("schema", "generated", "note", "devices")
+DEVICE_KEYS = ("arch", "ram_min_gb", "accel", "context", "swap",
+               "stt_chunk_seconds_max", "tts", "telegram_toolset", "roles",
+               "notes", "target_unverified")
 DEVICE_ARCHES = ("aarch64", "x86_64")
 DEVICE_ACCELS = ("cpu", "vulkan")
 DEVICE_MIN_CONTEXT = 64000
@@ -1405,35 +1417,86 @@ def _is_locked(entry):
             and entry.get("bytes") is not None)
 
 
+def _artifact_kind(entry):
+    """'stt' for an STT artifact (tagged with the 'stt' profile), else 'llm'.
+
+    Artifacts carry no role field; the 'stt' profile is the repo's STT marker
+    (whisper-base is the only current one). Candidates carry an explicit role.
+    """
+    return "stt" if "stt" in entry.get("profiles", []) else "llm"
+
+
 def _validate_device_roles(where, roles, index):
     """Validate one device's role map. Raises ManifestError.
 
-    Every role in DEVICE_ROLES must be present and be a list of ids. Each id
-    must resolve to an artifact or candidate. LLM roles must resolve to a
-    locked artifact or an explicitly research-only candidate. STT and decision
-    roles may name any known id (the Parakeet candidate is research-only).
+    Every role in DEVICE_ROLES must be present and be a list of ids; the five
+    DEVICE_REQUIRED_ROLES must be non-empty. Unknown role keys, duplicate ids
+    within a role, and cross-role kind mismatches are rejected. Every artifact
+    (not only LLM roles) must carry a full lock, so device-plan can never crash
+    on a null byte count. A non-standalone artifact must list all of its
+    dependencies in the same role. LLM roles take locked LLM artifacts or
+    research-only llm candidates; STT roles take locked STT artifacts or stt
+    candidates.
     """
     _require(isinstance(roles, dict), f"{where}.roles: must be an object")
+    for key in roles:
+        _require(key in DEVICE_ROLES,
+                 f"{where}.roles: unknown role key {key!r}")
     for role in DEVICE_ROLES:
         _require(role in roles, f"{where}.roles: missing role {role!r}")
         ids = roles[role]
         _require(isinstance(ids, list), f"{where}.roles.{role}: must be a list of ids")
+        if role in DEVICE_REQUIRED_ROLES:
+            _require(ids, f"{where}.roles.{role}: must be a non-empty list of ids")
+        seen = set()
         for idx, aid in enumerate(ids):
             rwhere = f"{where}.roles.{role}[{idx}]"
             _require(isinstance(aid, str) and aid, f"{rwhere}: must be a non-empty id")
             _check_no_control(aid, rwhere)
+            _require(aid not in seen,
+                     f"{rwhere}: duplicate id {aid!r} in role {role}")
+            seen.add(aid)
             _require(aid in index, f"{rwhere}: unknown artifact/candidate id {aid!r}")
             kind, entry = index[aid]
-            if role in LLM_ROLES:
-                if kind == "candidate":
+            if kind == "candidate":
+                if role in LLM_ROLES:
                     _require(entry.get("status") == "research-only",
                              f"{rwhere}: LLM role {role} may only use a "
                              f"research-only candidate, {aid!r} is "
                              f"{entry.get('status')!r}")
-                else:
-                    _require(_is_locked(entry),
-                             f"{rwhere}: LLM role {role} requires a locked "
-                             f"artifact, {aid!r} is unlocked")
+                    _require(entry.get("role") == "llm",
+                             f"{rwhere}: LLM role {role} may only use an llm "
+                             f"candidate, {aid!r} has role {entry.get('role')!r}")
+                elif role in STT_ROLES:
+                    _require(entry.get("role") == "stt",
+                             f"{rwhere}: STT role {role} may only use an stt "
+                             f"candidate, {aid!r} has role {entry.get('role')!r}")
+            else:
+                # Every artifact must be locked, not only the LLM roles: an
+                # unlocked artifact (null bytes) passed validate and then
+                # crashed device-plan at total += index[aid][1]["bytes"].
+                _require(_is_locked(entry),
+                         f"{rwhere}: role {role} requires a locked artifact "
+                         f"(non-null revision/sha256/bytes), {aid!r} is unlocked")
+                if role in LLM_ROLES:
+                    _require(_artifact_kind(entry) == "llm",
+                             f"{rwhere}: LLM role {role} may only use an LLM "
+                             f"artifact, {aid!r} is an STT artifact")
+                elif role in STT_ROLES:
+                    _require(_artifact_kind(entry) == "stt",
+                             f"{rwhere}: STT role {role} may only use an STT "
+                             f"artifact, {aid!r} is an LLM artifact")
+        # A non-standalone adapter is unusable without its base in the same
+        # role's id list (e.g. the LoRA needs lfm3-17b-q4 beside it).
+        for aid in ids:
+            kind, entry = index[aid]
+            if kind != "artifact" or entry.get("standalone_load", True):
+                continue
+            for dep in entry.get("dependencies", []):
+                _require(dep in seen,
+                         f"{where}.roles.{role}: non-standalone artifact "
+                         f"{aid!r} requires dependency {dep!r} in the same "
+                         f"role list")
 
 
 def validate_profiles(data, artifacts, cand_list):
@@ -1447,6 +1510,14 @@ def validate_profiles(data, artifacts, cand_list):
     """
     for where, text in _walk_strings(data):
         _check_encodable(text, where)
+    # Secret-like keys anywhere in the profiles are rejected, exactly as the
+    # manifest validator does: a profile must never carry a credential.
+    for where, key in _walk_secret_keys(data):
+        _fail(f"{where}: secret-like key {key!r} is not allowed")
+    # Unknown top-level keys are rejected, never silently ignored.
+    for key in data:
+        _require(key in PROFILE_ROOT_KEYS,
+                 f"unknown top-level key {key!r} in device profiles")
     devices = data.get("devices")
     _require(isinstance(devices, dict) and devices,
              "devices: must be a non-empty object")
@@ -1457,6 +1528,9 @@ def validate_profiles(data, artifacts, cand_list):
                  f"{where}: invalid device id {did!r}")
         _check_no_control(did, where)
         _require(isinstance(dev, dict), f"{where}: must be an object")
+        for key in dev:
+            _require(key in DEVICE_KEYS,
+                     f"{where}: unknown device key {key!r}")
         arch = dev.get("arch")
         _require(arch in DEVICE_ARCHES,
                  f"{where}.arch: must be one of {DEVICE_ARCHES}")

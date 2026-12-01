@@ -1,7 +1,7 @@
 {
   "schema": "edge-device-profiles/1",
   "generated": "2026-12-01",
-  "note": "Read-only device profile map for the v3 edge appliance (P1, no downloads). Each device refers to artifact ids in scripts/usb-build/artifacts.json BY ROLE. An id is either an artifact that exists today or a research-only candidate (parakeet-tdt-ptbr-30s-int8). The merged LFM3 Hermes GGUF (planned id lfm3-hermes-merged-q4) is NOT referenced: the primary uses the base+lora pair that exists (lfm3-17b-q4 + lfm3-hermes-lora-f16). decision_tier0_1 is the repo-built rules/TF-IDF router (planned id edge-decision-router, not an artifact), so its role list is empty. Every RAM/tok-s figure is an INFERRED budget; target_unverified is true for all three devices.",
+  "note": "Read-only device profile map for the v3 edge appliance (P1, no downloads). Each device refers to artifact ids in scripts/usb-build/artifacts.json BY ROLE. An id is either an artifact that exists today or a candidate (parakeet-tdt-ptbr-30s-int8). The merged LFM3 Hermes GGUF (planned id lfm3-hermes-merged-q4) is NOT referenced: the primary uses the base+lora pair that exists (lfm3-17b-q4 + lfm3-hermes-lora-f16). decision_tier0_1 is the repo-built rules/TF-IDF router (planned id edge-decision-router, not an artifact), so its role list is empty. Every RAM/tok-s figure is an INFERRED budget; target_unverified is true for all three devices.",
   "devices": {
     "pi5-4gb": {
       "arch": "aarch64",
@@ -55,8 +55,8 @@
       "tts": "none",
       "telegram_toolset": ["terminal"],
       "roles": {
-        "primary_llm": ["lfm3-17b-q4", "lfm3-hermes-lora-f16"],
-        "alt_llm_a": ["gemma-4-e4b-q4"],
+        "primary_llm": ["gemma-4-e4b-q4"],
+        "alt_llm_a": ["lfm3-17b-q4", "lfm3-hermes-lora-f16"],
         "alt_llm_b": ["qwen35-4b-q4"],
         "stt_primary": ["parakeet-tdt-ptbr-30s-int8"],
         "stt_alt": ["whisper-base"],

@@ -10,9 +10,11 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPTS = REPO / "scripts"
@@ -154,6 +156,184 @@ class TestDeviceProfilesRejections(unittest.TestCase):
         def mutate(d):
             d["schema"] = "edge-device-profiles/2"
         self._reject(mutate, "schema")
+
+
+class TestDeviceProfilesWholeClass(unittest.TestCase):
+    """Whole-class rejection: code == 2 AND empty stdout for BOTH the
+    `device-profiles validate` and `device-plan` subcommands, across every
+    lock field, required role, key class, kind mismatch and type/boundary.
+    """
+
+    def setUp(self):
+        self.base = load_profiles()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.artifacts = json.loads(MANIFEST.read_text(encoding="utf-8"))["artifacts"]
+
+    def _run_both(self, profiles_path, needle, manifest=MANIFEST, device="pi5-4gb"):
+        for cmd in (("device-profiles", "validate"),
+                    ("device-plan", "--device", device)):
+            code, out, err = run_cli(*cmd, "--manifest", str(manifest),
+                                     "--profiles", str(profiles_path))
+            self.assertEqual(code, 2,
+                             f"{cmd} expected exit 2 for {needle!r}: {out}{err}")
+            self.assertEqual(out, "", f"{cmd} wrote stdout for {needle!r}")
+            self.assertIn(needle.lower(), err.lower(),
+                          f"{cmd} missing {needle!r} in stderr: {err}")
+
+    def _reject_both(self, mutate, needle):
+        data = json.loads(json.dumps(self.base))
+        mutate(data)
+        path = write_profiles(self.tmp.name, data)
+        self._run_both(path, needle)
+
+    def _reject_with_manifest(self, manifest_mutate, profiles_mutate, needle):
+        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        manifest_mutate(manifest)
+        mpath = Path(self.tmp.name) / "artifacts.json"
+        mpath.write_text(json.dumps(manifest), encoding="utf-8")
+        data = json.loads(json.dumps(self.base))
+        profiles_mutate(data)
+        ppath = write_profiles(self.tmp.name, data)
+        self._run_both(ppath, needle, mpath)
+
+    def _first_artifact(self, did, role):
+        for aid in self.base["devices"][did]["roles"][role]:
+            if any(a["id"] == aid for a in self.artifacts):
+                return aid
+        return None
+
+    # --- Blocker 2: every lock field nulled individually x every role ---
+    def test_each_lock_field_nulled_every_artifact_role(self):
+        for did in self.base["devices"]:
+            for role in usb_manifest.DEVICE_ROLES:
+                aid = self._first_artifact(did, role)
+                if aid is None:
+                    continue
+                for field in ("revision", "sha256", "bytes"):
+                    with self.subTest(device=did, role=role, field=field):
+                        def mm(manifest, aid=aid, field=field):
+                            victim = next(a for a in manifest["artifacts"]
+                                          if a["id"] == aid)
+                            victim[field] = None
+                            victim["status"] = "unlocked"
+                        self._reject_with_manifest(mm, lambda d: None,
+                                                   "requires a locked artifact")
+
+    # --- Blocker 3a: missing / empty required roles ---
+    def test_each_required_role_missing_rejected(self):
+        for role in usb_manifest.DEVICE_REQUIRED_ROLES:
+            with self.subTest(role=role):
+                def mutate(d, role=role):
+                    del d["devices"]["pi5-4gb"]["roles"][role]
+                self._reject_both(mutate, "missing role")
+
+    def test_each_required_role_empty_rejected(self):
+        for role in usb_manifest.DEVICE_REQUIRED_ROLES:
+            with self.subTest(role=role):
+                def mutate(d, role=role):
+                    d["devices"]["pi5-4gb"]["roles"][role] = []
+                self._reject_both(mutate, "must be a non-empty list of ids")
+
+    # --- Blocker 3b: unknown keys on root / device / roles ---
+    def test_unknown_root_key_rejected(self):
+        self._reject_both(lambda d: d.__setitem__("extra", 1),
+                          "unknown top-level key")
+
+    def test_unknown_device_key_rejected(self):
+        self._reject_both(
+            lambda d: d["devices"]["pi5-4gb"].__setitem__("extra", 1),
+            "unknown device key")
+
+    def test_unknown_role_key_rejected(self):
+        self._reject_both(
+            lambda d: d["devices"]["pi5-4gb"]["roles"].__setitem__("extra", []),
+            "unknown role key")
+
+    # --- Blocker 3c: duplicate id and non-standalone adapter deps ---
+    def test_duplicate_id_in_role_rejected(self):
+        self._reject_both(
+            lambda d: d["devices"]["pi5-4gb"]["roles"].__setitem__(
+                "alt_llm_a", ["qwen35-08b-q4", "qwen35-08b-q4"]),
+            "duplicate id")
+
+    def test_nonstandalone_adapter_without_dependency_rejected(self):
+        # The LoRA (standalone_load:false) needs lfm3-17b-q4 in the same role.
+        self._reject_both(
+            lambda d: d["devices"]["pi5-4gb"]["roles"].__setitem__(
+                "primary_llm", ["lfm3-hermes-lora-f16"]),
+            "requires dependency")
+
+    # --- Blocker 3d: cross-role kind mismatches ---
+    def test_stt_artifact_in_llm_role_rejected(self):
+        self._reject_both(
+            lambda d: d["devices"]["pi5-4gb"]["roles"].__setitem__(
+                "alt_llm_a", ["whisper-base"]),
+            "may only use an LLM artifact")
+
+    def test_llm_artifact_in_stt_role_rejected(self):
+        self._reject_both(
+            lambda d: d["devices"]["pi5-4gb"]["roles"].__setitem__(
+                "stt_alt", ["qwen35-08b-q4"]),
+            "may only use an STT artifact")
+
+    # --- Blocker 5: type / bool / boundary sweeps ---
+    def test_field_type_and_boundary_sweeps(self):
+        first = "pi5-4gb"
+        cases = [
+            ("arch", "x86", "arch"),
+            ("arch", 1, "arch"),
+            ("ram_min_gb", 0, "ram_min_gb"),
+            ("ram_min_gb", -1, "ram_min_gb"),
+            ("ram_min_gb", True, "ram_min_gb"),
+            ("accel", "gpu", "accel"),
+            ("context", 63999, "context"),
+            ("context", True, "context"),
+            ("swap", "none", "swap"),
+            ("stt_chunk_seconds_max", 0, "stt_chunk_seconds_max"),
+            ("stt_chunk_seconds_max", 29, "stt_chunk_seconds_max"),
+            ("stt_chunk_seconds_max", True, "stt_chunk_seconds_max"),
+            ("target_unverified", 1, "target_unverified"),
+            ("notes", "", "notes"),
+        ]
+        for field, value, needle in cases:
+            with self.subTest(field=field, value=value):
+                def mutate(d, field=field, value=value):
+                    d["devices"][first][field] = value
+                self._reject_both(mutate, needle)
+
+    def test_device_id_uppercase_rejected(self):
+        def mutate(d):
+            d["devices"]["PI5-4GB"] = d["devices"].pop("pi5-4gb")
+        self._reject_both(mutate, "invalid device id")
+
+    def test_device_id_trailing_newline_rejected(self):
+        def mutate(d):
+            d["devices"]["pi5-4gb\n"] = d["devices"].pop("pi5-4gb")
+        self._reject_both(mutate, "control characters")
+
+    # --- Blocker 4: secret-like keys anywhere ---
+    def test_secret_key_rejected(self):
+        self._reject_both(
+            lambda d: d["devices"]["pi5-4gb"].__setitem__("telegram_bot_token", "x"),
+            "secret-like key")
+
+    def test_nested_secret_key_rejected(self):
+        self._reject_both(
+            lambda d: d.__setitem__("api_key", "x"),
+            "secret-like key")
+
+    # --- Zero-network proof for both new subcommands ---
+    def test_new_subcommands_open_no_socket(self):
+        def boom(*_a, **_k):
+            raise AssertionError("network access attempted")
+        with mock.patch.object(socket, "socket", boom), \
+                mock.patch.object(socket, "create_connection", boom):
+            for cmd in (("device-profiles", "validate"),
+                        ("device-plan", "--device", "pi5-4gb")):
+                code, out, err = run_cli(*cmd, "--manifest", str(MANIFEST),
+                                         "--profiles", str(PROFILES))
+                self.assertEqual(code, 0, out + err)
 
 
 class TestDevicePlan(unittest.TestCase):

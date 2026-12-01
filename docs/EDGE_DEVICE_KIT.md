@@ -23,9 +23,11 @@ token as human input. Three targets: D1 Pi 5 4 GB, D2 NUC 16 GB, D3 GMKtec
 | `nuc-16gb` | x86_64 | 16 GB | cpu | 65536 | zram+swapfile | parakeet-tdt-ptbr-30s-int8 (candidate) | whisper-base |
 | `gmktec-32gb` | x86_64 | 32 GB | vulkan | 65536 | zram+swapfile | parakeet-tdt-ptbr-30s-int8 (candidate) | whisper-base |
 
-All three use the LFM3-1.7B Hermes pair as the primary LLM
-(`lfm3-17b-q4` + `lfm3-hermes-lora-f16`); the merged GGUF
-(`lfm3-hermes-merged-q4`) is a PLANNED id, not referenced as a hard dependency.
+D1 and D2 use the LFM3-1.7B Hermes pair as the primary LLM
+(`lfm3-17b-q4` + `lfm3-hermes-lora-f16`); D3 (`gmktec-32gb`, Vulkan) uses
+Gemma 4 E4B Q4_K_M (`gemma-4-e4b-q4`) as the primary and the same LFM3 pair as
+alt A. The merged GGUF (`lfm3-hermes-merged-q4`) is a PLANNED id, not referenced
+as a hard dependency.
 Per-device STT chunking is ≤28 s, TTS is `none`, and the Telegram toolset is
 `[terminal]` (shell as non-sudo `edge`). Full role maps live in
 `scripts/usb-build/device-profiles.json` (schema `edge-device-profiles/1`).
@@ -76,7 +78,7 @@ aux, or stray `*_API_KEY`.
 ## Planned vs existing artifact ids
 
 `device-profiles.json` references only ids that exist in `artifacts.json`
-today, plus the research-only candidate `parakeet-tdt-ptbr-30s-int8`. The
+today, plus the candidate `parakeet-tdt-ptbr-30s-int8`. The
 following plan ideals are PLANNED ids and are deliberately NOT referenced as
 hard dependencies: `lfm3-hermes-merged-q4` (merged GGUF), a portable Vulkan
 `llama-server` build, and promotion of the Parakeet candidate to a locked
