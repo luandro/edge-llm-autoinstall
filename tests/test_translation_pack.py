@@ -1502,6 +1502,24 @@ class TestRehearsalScript(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertEqual(self._run_line(), None)
 
+    def test_comment_references_row_fails_before_docker(self):
+        # A "# REFERENCES.txt" comment plus a valid OTHER.txt row passes
+        # `sha256sum --strict -c` (comments are ignored) but must NOT satisfy the
+        # REFERENCES.txt pin: the rehearsal must fail before docker.
+        (self.samples / "OTHER.txt").write_text("x", encoding="utf-8")
+        (self.samples / "SHA256SUMS").write_text(
+            f"# REFERENCES.txt\n"
+            f"{sha256_bytes(b'x')}  OTHER.txt\n", encoding="utf-8")
+        res = self._run(["--pack", str(self.pack), "--kit", str(self.kit)])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self._run_line(), None)
+
+    def test_real_references_row_proceeds_to_docker(self):
+        # A genuine 64-hex REFERENCES.txt checksum row lets the rehearsal proceed.
+        res = self._run(["--pack", str(self.pack), "--kit", str(self.kit)])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self._assert_mounts(self._run_line())
+
     def test_duplicate_en_line_fails_before_docker(self):
         (self.samples / "REFERENCES.txt").write_text(
             "EN: one.\nEN: two.\n", encoding="utf-8")
@@ -2064,6 +2082,101 @@ class TestFetchFilePartCleanup(unittest.TestCase):
         self._run("gitblob", 10, git_blob_sha1_bytes(b"Y" * 10), b"X" * 10)
         self.assertFalse(self.dest.with_name(self.dest.name + ".part").exists())
         self.assertFalse(self.dest.exists())
+
+
+class TestSwapRecovery(unittest.TestCase):
+    """Blocker 2: an interrupted swap self-heals; the prior pack is never stranded."""
+
+    def _run_build(self, staging, lock, fx):
+        args = build_mod.argparse.Namespace(
+            staging=str(staging), dry_run=False, verify_only=False, yes=True,
+            reference_convert=False)
+
+        def fake_convert(args, lock, pack, staging):
+            model_dir = pack / "model"
+            model_dir.mkdir(parents=True, exist_ok=True)
+            for name, data in fx.model_bytes.items():
+                (model_dir / name).write_bytes(data)
+            for name, data in fx.spm_bytes.items():
+                (model_dir / name).write_bytes(data)
+            wheel_dir = pack / "wheels" / "x86_64" / "cp311"
+            wheel_dir.mkdir(parents=True, exist_ok=True)
+            (wheel_dir / fx.lock["wheels"][0]["filename"]).write_bytes(fx.wheel_bytes)
+            cache_source = pack.parent / ".opus-mt-cache" / "source"
+            cache_source.mkdir(parents=True, exist_ok=True)
+            (cache_source / "README.md").write_text("upstream\n", encoding="utf-8")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            with unittest.mock.patch.object(build_mod, "load_lock", lambda: lock), \
+                    unittest.mock.patch.object(build_mod, "convert", fake_convert), \
+                    unittest.mock.patch.object(
+                        build_mod.shutil, "disk_usage",
+                        lambda p: type("D", (), {"free": 10 ** 12})()), \
+                    unittest.mock.patch.object(build_mod.os, "geteuid", lambda: 1):
+                build_mod.build(args)
+        return buf.getvalue()
+
+    def _no_leftovers(self, staging):
+        self.assertEqual(build_mod._leftover_backups(staging), [])
+
+    def test_interrupted_swap_then_new_run_restores_prior_pack(self):
+        # Simulate an interruption after pack->backup but before temp->pack: the
+        # prior pack sits under a .bak-<pid> sibling and pack/ is missing. A new
+        # run's startup recovery must restore it (no stranding) and then publish.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        staging = Path(tmp.name) / "staging"
+        staging.mkdir()
+        fx = PackFixture(staging)  # a valid prior pack at staging/PACK_NAME
+        lock = fx.lock
+        pack = staging / build_mod.PACK_NAME
+        backup = staging / f".{build_mod.PACK_NAME}.bak-99999"
+        os.replace(pack, backup)
+        self.assertFalse(pack.exists())
+        out = self._run_build(staging, lock, fx)
+        self.assertIn("Published", out)
+        self.assertTrue(pack.is_dir())
+        with contextlib.redirect_stdout(io.StringIO()):
+            build_mod.verify_pack(pack, lock)
+        self._no_leftovers(staging)
+
+    def test_clean_build_with_prior_pack_swaps_and_verifies(self):
+        # A clean build over an existing valid pack swaps in the new pack and
+        # verifies, leaving no temp/backup siblings behind.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        staging = Path(tmp.name) / "staging"
+        staging.mkdir()
+        fx = PackFixture(staging)
+        lock = fx.lock
+        pack = staging / build_mod.PACK_NAME
+        out = self._run_build(staging, lock, fx)
+        self.assertIn("Published", out)
+        self.assertTrue(pack.is_dir())
+        with contextlib.redirect_stdout(io.StringIO()):
+            build_mod.verify_pack(pack, lock)
+        self._no_leftovers(staging)
+
+    def test_leftover_backup_with_pack_present_is_dropped(self):
+        # If pack/ already exists the swap completed; a stale leftover backup is
+        # removed, not restored over the fresh pack.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        staging = Path(tmp.name) / "staging"
+        staging.mkdir()
+        fx = PackFixture(staging)
+        lock = fx.lock
+        pack = staging / build_mod.PACK_NAME
+        stale = staging / f".{build_mod.PACK_NAME}.bak-99999"
+        stale.mkdir()
+        (stale / "junk.bin").write_bytes(b"junk")
+        build_mod._recover_leftover_backup(pack, staging)
+        self.assertTrue(pack.is_dir())
+        self.assertFalse(stale.exists())
+        with contextlib.redirect_stdout(io.StringIO()):
+            build_mod.verify_pack(pack, lock)
+        self._no_leftovers(staging)
 
 
 if __name__ == "__main__":

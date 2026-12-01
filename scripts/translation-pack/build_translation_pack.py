@@ -825,32 +825,69 @@ def _populate_pack(args, lock, pack, staging):
     _finalize_pack(pack, lock)
 
 
-def _swap_into_place(pack, tmp_pack, staging):
-    """Atomically move tmp_pack into pack, preserving the previous pack on failure.
+def _remove_path(path):
+    """Remove a file, symlink, or directory tree if it exists."""
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
 
-    The old pack (if any) is moved aside to a sibling backup, the freshly built
-    and verified temp is renamed into place, then the backup is removed. If the
-    final rename fails, the previous pack is restored. Either way the temp is
+
+def _leftover_backups(staging):
+    """Sibling backup dirs left by a previously interrupted swap."""
+    return sorted(p for p in staging.glob(f".{PACK_NAME}.bak-*"))
+
+
+def _recover_leftover_backup(pack, staging):
+    """Roll a leftover swap backup back into pack/ so an interrupted swap heals.
+
+    An interruption between the two adjacent renames in _swap_into_place leaves
+    the prior pack under a `.bak-<pid>` sibling with pack/ missing. Restore it so
+    the next run self-heals and the prior pack is never stranded. If pack/ already
+    exists the swap completed the second rename, so the leftover backup is stale
+    and is simply removed (restoring it would clobber the freshly swapped pack).
+    """
+    for backup in _leftover_backups(staging):
+        if pack.exists():
+            _remove_path(backup)
+            continue
+        if backup.is_symlink():
+            fail(f"refuse symlinked swap backup: {backup}")
+        os.replace(backup, pack)
+
+
+def _swap_into_place(pack, tmp_pack, staging):
+    """Move tmp_pack into pack, preserving the previous pack on failure.
+
+    A truly atomic directory exchange is not available in the stdlib, so the two
+    renames (pack->backup, then temp->pack) are kept adjacent to minimize the
+    window where pack/ is missing. The prior pack is moved to a sibling backup
+    immediately before the temp is renamed into place, and the backup is removed
+    only after the temp->pack rename succeeds; if that final rename fails the
+    prior pack is restored. If the process is interrupted between the two renames,
+    the next run's startup recovery (_recover_leftover_backup) rolls the backup
+    back into pack/, so the prior pack is never stranded. Either way the temp is
     gone; on success only the new pack remains.
     """
     pid = os.getpid()
     backup = staging / f".{PACK_NAME}.bak-{pid}"
     had_prev = pack.exists()
     if had_prev:
-        if backup.exists():
-            if backup.is_dir() and not backup.is_symlink():
-                shutil.rmtree(backup)
-            else:
-                backup.unlink()
+        _remove_path(backup)
         os.replace(pack, backup)
-    try:
+        # Adjacent renames: minimize the window where pack/ is absent.
+        try:
+            os.replace(tmp_pack, pack)
+        except OSError:
+            if backup.exists() and not pack.exists():
+                os.replace(backup, pack)
+            raise
+        _remove_path(backup)
+    else:
         os.replace(tmp_pack, pack)
-    except OSError:
-        if had_prev and backup.exists() and not pack.exists():
-            os.replace(backup, pack)
-        raise
-    if had_prev:
-        shutil.rmtree(backup, ignore_errors=True)
 
 
 def build(args):
@@ -896,6 +933,11 @@ def build(args):
             + build_total + 1_000_000_000 + 5_000_000_000)
     if free < need:
         fail(f"low free space: {free} < {need}; keep ~6 GB headroom")
+
+    # Self-heal a swap interrupted on a previous run: restore a leftover backup
+    # into pack/ (or drop a stale one) before building, so the prior pack is never
+    # stranded under a .bak-<pid> sibling.
+    _recover_leftover_backup(pack, staging)
 
     # Atomic rebuild: build into a temp sibling dir and swap into pack/ only
     # after _populate_pack (which ends in _finalize_pack/verify_pack) succeeds.
