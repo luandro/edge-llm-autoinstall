@@ -161,18 +161,32 @@ class DetectProfileTest(unittest.TestCase):
     def test_sysroot_ignored_by_drm_when_not_plan(self):
         """A real run (plan=0) must ignore the sysroot DRM fixture.
 
-        The fixture advertises an AMD card; with plan=0 the real /sys is read,
-        so DRM_VENDOR must not be the fixture's 'amd'.
+        Host-independent: read the real /sys DRM vendor first, then advertise
+        the opposite vendor in the fixture. With plan=0 the real /sys is read,
+        so DRM_VENDOR must equal the real host vendor, not the fixture's.
         """
+        real = subprocess.run(
+            ["bash", "-c",
+             'for d in /sys/class/drm/card*/device/vendor; do '
+             '[ -r "$d" ] && { cat "$d"; exit 0; }; done; exit 0'],
+            capture_output=True, text=True).stdout.strip()
+        # Map the real vendor id to a name; default to "amd" if unknown/absent.
+        vendor_names = {"0x1002": "amd", "0x10de": "nvidia", "0x8086": "intel"}
+        real_name = vendor_names.get(real, "amd")
+        fixture_name = "nvidia" if real_name != "nvidia" else "amd"
+        fixture_id = {"amd": "0x1002", "nvidia": "0x10de",
+                      "intel": "0x8086"}[fixture_name]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "nuc"
             make_sysroot(root, "x86_64", 16384)
             card = root / "sys" / "class" / "drm" / "card0" / "device"
             card.mkdir(parents=True)
-            (card / "vendor").write_text("0x1002\n", encoding="utf-8")  # AMD
+            (card / "vendor").write_text(fixture_id + "\n", encoding="utf-8")
             res = run_detect(root, "nuc-16gb", plan=0)
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertNotEqual(fields(res.stdout).get("DRM_VENDOR"), "amd")
+            # plan=0 reads the real /sys, so the fixture vendor must NOT leak.
+            self.assertNotEqual(fields(res.stdout).get("DRM_VENDOR"),
+                               fixture_name)
 
     def test_arch_none_host_fallback(self):
         """arch=None fixture falls back to uname; no unbound-variable crash."""
@@ -324,7 +338,24 @@ class UsersPlanGateTest(unittest.TestCase):
     """07-users must take the plan branch only when EDGE_SETUP_PLAN=1."""
 
     def _run(self, tmp, plan):
-        env = {"PATH": "/usr/bin:/bin",
+        bin_dir = Path(tmp) / "bin"
+        bin_dir.mkdir()
+        home = Path(tmp) / "home"
+        home.mkdir()
+        # Stub id/useradd/install so the test can never touch real users or
+        # /var/lib/edge, even as root or as user 'edge' on a merged-/usr host.
+        # Each stub records its invocation so tests can assert it was/wasn't hit.
+        record = Path(tmp) / "called"
+        for tool in ("id", "useradd", "install"):
+            (bin_dir / tool).write_text(
+                "#!/usr/bin/env bash\n"
+                f"printf '%s\\n' '{tool}' >> \"{record}\"\n"
+                # id: report 'edge' absent so the real branch would call useradd.
+                "if [[ \"" + tool + "\" == id ]]; then exit 1; fi\n"
+                "exit 0\n", encoding="utf-8")
+            (bin_dir / tool).chmod(0o755)
+        env = {"PATH": f"{bin_dir}:/usr/bin:/bin",
+               "HOME": str(home),
                "EDGE_SETUP_PLAN": str(plan),
                "EDGE_SETUP_SYSROOT": str(Path(tmp) / "sysroot"),
                "EDGE_SETUP_STATE_DIR": str(Path(tmp) / "state"),
@@ -339,8 +370,13 @@ class UsersPlanGateTest(unittest.TestCase):
         """SYSROOT set but PLAN=0 must NOT print the plan (it tries useradd)."""
         with tempfile.TemporaryDirectory() as tmp:
             res = self._run(tmp, plan=0)
-            self.assertNotIn("PLAN would run: useradd", res.stdout + res.stderr)
-            self.assertNotIn("PLAN 07-users ok", res.stdout + res.stderr)
+            combined = res.stdout + res.stderr
+            self.assertNotIn("PLAN would run: useradd", combined)
+            self.assertNotIn("PLAN 07-users ok", combined)
+            # The real (non-plan) branch ran: useradd stub was invoked, so the
+            # plan branch was NOT taken.
+            called = (Path(tmp) / "called").read_text()
+            self.assertIn("useradd", called)
 
     def test_plan_takes_plan_branch(self):
         """PLAN=1 must print the plan and change nothing."""
@@ -363,9 +399,11 @@ class DiskLvmTest(unittest.TestCase):
             "#!/usr/bin/env bash\n"
             "if [[ \" $* \" == *' -s '* ]]; then printf 'lvm\\n'; exit 0; fi\n"
             "printf 'lvm  1  1\\n'\n", encoding="utf-8")
-        # Fake lvs: emit the LV path and the requested free count.
+        # Fake lvs: emit the LV path and the requested free count, and record
+        # that it ran so the --plan test can assert it is NOT called in plan.
         (bin_dir / "lvs").write_text(
             "#!/usr/bin/env bash\n"
+            f"printf 'x\\n' > \"{Path(tmp) / 'lvs.called'}\"\n"
             f"printf '/dev/vg0/root {free_count}\\n'\n", encoding="utf-8")
         # Fake lvextend: record its argv so the test can assert the target.
         (bin_dir / "lvextend").write_text(
@@ -406,7 +444,10 @@ class DiskLvmTest(unittest.TestCase):
             self.assertFalse((Path(tmp) / "lvextend.args").exists())
             combined = res.stdout + res.stderr
             self.assertIn("PLAN would run: lvs", combined)
-            self.assertIn("PLAN would run: lvextend", combined)
+            self.assertIn("lvextend -r -l +100%FREE", combined)
+            # In --plan the lvs query must NOT actually run (no lock, no
+            # unprivileged failure): the fake lvs records its invocation.
+            self.assertFalse((Path(tmp) / "lvs.called").exists())
 
 
 if __name__ == "__main__":
