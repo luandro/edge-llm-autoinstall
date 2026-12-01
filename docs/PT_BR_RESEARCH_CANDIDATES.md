@@ -92,6 +92,16 @@ não 30s), com quantização INT8 feita por um terceiro (calneymgp), maior, e cu
 WER no card é só do baseline FP32 (nenhum WER INT8 medido). Ambos devem passar
 por um A/B `onnx-asr` no laptop antes de qualquer promoção.
 
+### Pacote STT offline (fora do kit)
+
+O candidato `parakeet-tdt-ptbr-30s-int8` é montado num pacote offline separado
+por `scripts/stt-pack/build_parakeet_pack.py`, com trava em
+`scripts/stt-pack/parakeet-30s-int8.lock.json` (seis arquivos INT8 no SHA
+`467eab0…` e as rodas `onnx-asr`/`onnxruntime`/`numpy`/`protobuf`/
+`flatbuffers`/`packaging`). O pacote nunca entra no kit nem nos totais do
+manifesto; os campos de trava do candidato aqui continuam `null` até promoção.
+Veja [STT Parakeet pack](STT_PARAKEET_PACK.md).
+
 ## Demais candidatos (nota de pesquisa, fora do manifesto)
 
 - `joaorura` sherpa-onnx (~671 MB, sem WER reportado).

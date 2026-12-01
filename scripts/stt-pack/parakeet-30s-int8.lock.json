@@ -1,0 +1,230 @@
+{
+  "schema": "edge-llm-stt-pack/1",
+  "id": "parakeet-tdt-ptbr-30s-int8",
+  "repo": "alefiury/parakeet-tdt-v3-ptBR-30s-onnx",
+  "base_repo": "alexandreacff/parakeet-tdt-v3-ptBR-30s",
+  "revision": "467eab0884532adfb9d532c074efa1230962ce34",
+  "model_type": "nemo-conformer-tdt",
+  "quantization": "int8",
+  "load_model": {
+    "backend": "onnx-asr",
+    "name": "nemo-conformer-tdt",
+    "quantization": "int8"
+  },
+  "license": {
+    "id": "cc-by-4.0",
+    "review": "pending",
+    "attribution_required": true,
+    "chain": [
+      "NVIDIA",
+      "alexandreacff",
+      "alefiury"
+    ]
+  },
+  "files": [
+    {
+      "name": "encoder-model.int8.onnx",
+      "bytes": 654315598,
+      "lfs": true,
+      "sha256": "2c5ebaa2c0a67ef05cc20e794a0d61006d4733054d1f469b42c2a9aad0e40710",
+      "git_blob_sha1": null
+    },
+    {
+      "name": "decoder_joint-model.int8.onnx",
+      "bytes": 18309430,
+      "lfs": true,
+      "sha256": "c6ff05fd0e7babc0fce036421d3cc7f979cb2e64e3a7afcab95b29b39bc03c5d",
+      "git_blob_sha1": null
+    },
+    {
+      "name": "nemo128.onnx",
+      "bytes": 139764,
+      "lfs": true,
+      "sha256": "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f",
+      "git_blob_sha1": null
+    },
+    {
+      "name": "config.json",
+      "bytes": 91,
+      "lfs": false,
+      "sha256": null,
+      "git_blob_sha1": "d6e61a3e42d0bdac237757bbfdaf6756bb1cde3b"
+    },
+    {
+      "name": "vocab.txt",
+      "bytes": 93939,
+      "lfs": false,
+      "sha256": null,
+      "git_blob_sha1": "fc43e1c723e262df60b70e1919614417162d1fe2"
+    },
+    {
+      "name": "README.md",
+      "bytes": 10397,
+      "lfs": false,
+      "sha256": null,
+      "git_blob_sha1": "dd871540f8af488c1c9e9ecebe28ac93b71eedfe"
+    }
+  ],
+  "wheels": [
+    {
+      "package": "onnx-asr",
+      "version": "0.12.0",
+      "filename": "onnx_asr-0.12.0-py3-none-any.whl",
+      "arch": "any",
+      "python": "py3",
+      "url": "https://files.pythonhosted.org/packages/6a/60/2fa469a2ee674c35ab48821a1039762ae7b9d0b88188ac1012e779477f76/onnx_asr-0.12.0-py3-none-any.whl",
+      "bytes": 3980006,
+      "sha256": "5e7ceca454609819ea7833f61e2302e0c8f6ece4f8a78b66c5daba53cb51de4a"
+    },
+    {
+      "package": "onnxruntime",
+      "version": "1.32.0",
+      "filename": "onnxruntime-1.32.0-cp311-cp311-manylinux_2_28_x86_64.whl",
+      "arch": "x86_64",
+      "python": "cp311",
+      "url": "https://files.pythonhosted.org/packages/1d/46/e6f356c9539d2eed44126de3421a81e217da2ad91b22dc11b379cb1e384f/onnxruntime-1.32.0-cp311-cp311-manylinux_2_28_x86_64.whl",
+      "bytes": 27773237,
+      "sha256": "5a34fc4dfeb5a7b4a74c95dcba1e773d722abda720b474edf1b0c419dc6d163d"
+    },
+    {
+      "package": "onnxruntime",
+      "version": "1.32.0",
+      "filename": "onnxruntime-1.32.0-cp312-cp312-manylinux_2_28_x86_64.whl",
+      "arch": "x86_64",
+      "python": "cp312",
+      "url": "https://files.pythonhosted.org/packages/a3/81/55845186c20cba59f614991f4065dea148e48eeb9749893768c85ce64327/onnxruntime-1.32.0-cp312-cp312-manylinux_2_28_x86_64.whl",
+      "bytes": 27780211,
+      "sha256": "99e1074c4b2197accd5073052a465361be17b89c093b8ffb6e6bd8f986c52df8"
+    },
+    {
+      "package": "onnxruntime",
+      "version": "1.32.0",
+      "filename": "onnxruntime-1.32.0-cp313-cp313-manylinux_2_28_x86_64.whl",
+      "arch": "x86_64",
+      "python": "cp313",
+      "url": "https://files.pythonhosted.org/packages/92/74/1f7c51522822e93aa91f633ebcd75688e2deebeca5901b2e6da8a8c5ad7c/onnxruntime-1.32.0-cp313-cp313-manylinux_2_28_x86_64.whl",
+      "bytes": 27780404,
+      "sha256": "02ea12a28c069ea8510093d95a7f6ff8126bfd9fc5c0d3381c03b80fb2b424ba"
+    },
+    {
+      "package": "onnxruntime",
+      "version": "1.32.0",
+      "filename": "onnxruntime-1.32.0-cp311-cp311-manylinux_2_28_aarch64.whl",
+      "arch": "aarch64",
+      "python": "cp311",
+      "url": "https://files.pythonhosted.org/packages/b7/30/103820b32e9dc1d1fcfc5b519fd2de5bd699d25a25895caf5d726350d1b5/onnxruntime-1.32.0-cp311-cp311-manylinux_2_28_aarch64.whl",
+      "bytes": 23195070,
+      "sha256": "2303372a85299b6757b0e11e1cbf13e410ddf7e10c37f4b37e99d1c90e7daf7c"
+    },
+    {
+      "package": "onnxruntime",
+      "version": "1.32.0",
+      "filename": "onnxruntime-1.32.0-cp312-cp312-manylinux_2_28_aarch64.whl",
+      "arch": "aarch64",
+      "python": "cp312",
+      "url": "https://files.pythonhosted.org/packages/4a/8f/1e43fb994513c7c7a9c6965272ef89d963c1bd4080993a6267bf913701d1/onnxruntime-1.32.0-cp312-cp312-manylinux_2_28_aarch64.whl",
+      "bytes": 23196724,
+      "sha256": "e36c187006e7a7c8b8d6d57f1a209dd63f52430dca6c282b177718ad6b841054"
+    },
+    {
+      "package": "onnxruntime",
+      "version": "1.32.0",
+      "filename": "onnxruntime-1.32.0-cp313-cp313-manylinux_2_28_aarch64.whl",
+      "arch": "aarch64",
+      "python": "cp313",
+      "url": "https://files.pythonhosted.org/packages/96/c7/26be6be3ebe42597a521645a7bb18701ce0716af87af0cd2c9281d2e84a5/onnxruntime-1.32.0-cp313-cp313-manylinux_2_28_aarch64.whl",
+      "bytes": 23195811,
+      "sha256": "54d02baff2df38777b4c3cc7af326406fe8b8a48f54720f4c446d2d327920a79"
+    },
+    {
+      "package": "numpy",
+      "version": "2.3.5",
+      "filename": "numpy-2.3.5-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "arch": "x86_64",
+      "python": "cp311",
+      "url": "https://files.pythonhosted.org/packages/65/fb/2b23769462b34398d9326081fad5655198fcf18966fcb1f1e49db44fbf31/numpy-2.3.5-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "bytes": 16897903,
+      "sha256": "8cba086a43d54ca804ce711b2a940b16e452807acebe7852ff327f1ecd49b0d4"
+    },
+    {
+      "package": "numpy",
+      "version": "2.3.5",
+      "filename": "numpy-2.3.5-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "arch": "x86_64",
+      "python": "cp312",
+      "url": "https://files.pythonhosted.org/packages/b6/23/2a1b231b8ff672b4c450dac27164a8b2ca7d9b7144f9c02d2396518352eb/numpy-2.3.5-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "bytes": 16606086,
+      "sha256": "0d8163f43acde9a73c2a33605353a4f1bc4798745a8b1d73183b28e5b435ae28"
+    },
+    {
+      "package": "numpy",
+      "version": "2.3.5",
+      "filename": "numpy-2.3.5-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "arch": "x86_64",
+      "python": "cp313",
+      "url": "https://files.pythonhosted.org/packages/f5/10/ca162f45a102738958dcec8023062dad0cbc17d1ab99d68c4e4a6c45fb2b/numpy-2.3.5-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "bytes": 16597430,
+      "sha256": "11e06aa0af8c0f05104d56450d6093ee639e15f24ecf62d417329d06e522e017"
+    },
+    {
+      "package": "numpy",
+      "version": "2.3.5",
+      "filename": "numpy-2.3.5-cp311-cp311-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl",
+      "arch": "aarch64",
+      "python": "cp311",
+      "url": "https://files.pythonhosted.org/packages/f2/2b/05bbeb06e2dff5eab512dfc678b1cc5ee94d8ac5956a0885c64b6b26252b/numpy-2.3.5-cp311-cp311-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl",
+      "bytes": 14557282,
+      "sha256": "3095bdb8dd297e5920b010e96134ed91d852d81d490e787beca7e35ae1d89cf7"
+    },
+    {
+      "package": "numpy",
+      "version": "2.3.5",
+      "filename": "numpy-2.3.5-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl",
+      "arch": "aarch64",
+      "python": "cp312",
+      "url": "https://files.pythonhosted.org/packages/74/78/fcd41e5a0ce4f3f7b003da85825acddae6d7ecb60cf25194741b036ca7d6/numpy-2.3.5-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl",
+      "bytes": 14250702,
+      "sha256": "8b973c57ff8e184109db042c842423ff4f60446239bd585a5131cc47f06f789d"
+    },
+    {
+      "package": "numpy",
+      "version": "2.3.5",
+      "filename": "numpy-2.3.5-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl",
+      "arch": "aarch64",
+      "python": "cp313",
+      "url": "https://files.pythonhosted.org/packages/95/03/dc0723a013c7d7c19de5ef29e932c3081df1c14ba582b8b86b5de9db7f0f/numpy-2.3.5-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl",
+      "bytes": 14248902,
+      "sha256": "9c75442b2209b8470d6d5d8b1c25714270686f14c749028d2199c54e29f20b4d"
+    },
+    {
+      "package": "protobuf",
+      "version": "7.36.2",
+      "filename": "protobuf-7.36.2-py3-none-any.whl",
+      "arch": "any",
+      "python": "py3",
+      "url": "https://files.pythonhosted.org/packages/e4/04/d52c7016b04b6c5108f26691f9d33ec82a9b65d041f1a9c771137693d618/protobuf-7.36.2-py3-none-any.whl",
+      "bytes": 179806,
+      "sha256": "bdb3a345d48db958e6ce1f18e508beb0cc981d64f24088427549c866cd039f1e"
+    },
+    {
+      "package": "flatbuffers",
+      "version": "25.12.19",
+      "filename": "flatbuffers-25.12.19-py2.py3-none-any.whl",
+      "arch": "any",
+      "python": "py3",
+      "url": "https://files.pythonhosted.org/packages/e8/2d/d2a548598be01649e2d46231d151a6c56d10b964d94043a335ae56ea2d92/flatbuffers-25.12.19-py2.py3-none-any.whl",
+      "bytes": 26661,
+      "sha256": "7634f50c427838bb021c2d66a3d1168e9d199b0607e6329399f04846d42e20b4"
+    },
+    {
+      "package": "packaging",
+      "version": "26.4",
+      "filename": "packaging-26.4-py3-none-any.whl",
+      "arch": "any",
+      "python": "py3",
+      "url": "https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl",
+      "bytes": 140049,
+      "sha256": "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2"
+    }
+  ]
+}
