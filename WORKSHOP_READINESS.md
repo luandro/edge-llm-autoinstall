@@ -224,3 +224,7 @@ These close the laptop-side correction backlog at the script/document level. The
 - `scripts/freeze-kit.sh` froze the kit to `/home/luandro/edge-workshop-kit-archive/`: `FREEZE_OK`, 16 manifests verified on the **copy**, marker matched, `METADATA_OK`, secret preflight clean. This closes the evidence-loss gap from §17/§18.
 - Full x86-64 `--network none` rehearsal against the rebuilt kit: `REHEARSAL_EXIT=0`, `PASS x86_64 full`, 12 answer records (six models × PT summary + EN→PT) and 2 STT records. LFM3 base and LoRA produced correct bounded translations; the earlier 0.8B/2B "Friday at nine" caveat and gemma verbosity remain, as do approximate eSpeak STT transcripts. Human quality verdicts are still required (action A4).
 - Physical-target status is unchanged: CONDITIONAL GO (x86-64), UNVERIFIED/NO-GO (ARM64), NO-GO (physical deployment). The kit is now durable and ready for a target session, but no target hardware has been used.
+
+## 20. OPUS-MT EN→pt-BR translation pack (research-only, 2026-12-01)
+
+A separate offline EN→pt-BR translation pack (`opus-mt-en-ptbr-ct2-int8`, built by `scripts/translation-pack/build_translation_pack.py`, doc `docs/TRANSLATION_OPUS_PACK.md`) now exists alongside the STT pack. It is **research-only**: not promoted, not written to any kit or USB, target-only (no host install). Int8 quality and the `cc-by-4.0` license review are pending; workshop EN→PT stays on the LLM path (`qwen35-08b-q4`).

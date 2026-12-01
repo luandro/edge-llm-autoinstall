@@ -1,7 +1,7 @@
 {
   "schema": "edge-llm-artifacts/1",
   "generated_from": "scripts/usb-build/models.tsv",
-  "note": "Read-only manifest for the offline USB artifact set. sha256 copied from each bundle SHA256SUMS, bytes from stat on the frozen kit, repo/filename/revision from the frozen kit provenance/models.lock. Null means not readable locally; never guess. No absolute kit paths are stored; kit_path is relative to a kit root. The v2 scripts (prepare-usb.sh, build-arm64-cross.sh, usb-build/rehearse.py) consume this manifest via `python3 scripts/usb_manifest.py v2-rows`, falling back to models.tsv only when the manifest is absent; an existing but invalid manifest fails closed. The optional `candidates` array lists research candidates that are not on the kit and are excluded from every total; see docs/PT_BR_RESEARCH_CANDIDATES.md. The `parakeet-tdt-ptbr-30s-int8` candidate is built into a separate offline STT pack by scripts/stt-pack/build_parakeet_pack.py; its lock fields here stay null until that pack is promoted; see docs/STT_PARAKEET_PACK.md.",
+  "note": "Read-only manifest for the offline USB artifact set. sha256 copied from each bundle SHA256SUMS, bytes from stat on the frozen kit, repo/filename/revision from the frozen kit provenance/models.lock. Null means not readable locally; never guess. No absolute kit paths are stored; kit_path is relative to a kit root. The v2 scripts (prepare-usb.sh, build-arm64-cross.sh, usb-build/rehearse.py) consume this manifest via `python3 scripts/usb_manifest.py v2-rows`, falling back to models.tsv only when the manifest is absent; an existing but invalid manifest fails closed. The optional `candidates` array lists research candidates that are not on the kit and are excluded from every total; see docs/PT_BR_RESEARCH_CANDIDATES.md. The `parakeet-tdt-ptbr-30s-int8` candidate is built into a separate offline STT pack by scripts/stt-pack/build_parakeet_pack.py; its lock fields here stay null until that pack is promoted; see docs/STT_PARAKEET_PACK.md. The `opus-mt-tc-big-en-pt` candidate (with the `opus-mt-en-pt-ct2-int8-gow-solucoes` research-only comparator) is built into a separate offline EN->pt-BR translation pack by scripts/translation-pack/build_translation_pack.py; its lock fields here stay null until that pack is promoted; see docs/TRANSLATION_OPUS_PACK.md.",
   "profiles": ["pi4", "pi8", "pi16", "nuc16", "k11", "lfm3", "lfm3-lora", "stt"],
   "artifacts": [
     {
@@ -227,19 +227,46 @@
     {
       "id": "opus-mt-tc-big-en-pt",
       "repo": "Helsinki-NLP/opus-mt-tc-big-en-pt",
+      "base_repo": "Helsinki-NLP/opus-mt-tc-big-en-pt",
       "role": "translation",
       "host": "huggingface",
       "targets": ["pi5-4gb", "nuc-n95", "k11"],
       "status": "candidate",
       "proposed_pack": "core",
       "license": {"id": "cc-by-4.0", "review": "pending", "attribution_required": true},
-      "files": [],
+      "files": ["config.json", "generation_config.json", "model.safetensors", "source.spm", "target.spm", "tokenizer_config.json", "vocab.json", "special_tokens_map.json", "README.md"],
       "revision": null,
       "sha256": null,
       "bytes": null,
-      "evidence": [],
+      "evidence": [
+        {"kind": "upstream-metadata", "ref": "https://huggingface.co/api/models/Helsinki-NLP/opus-mt-tc-big-en-pt"},
+        {"kind": "upstream-metadata", "ref": "https://huggingface.co/api/models/Helsinki-NLP/opus-mt-tc-big-en-pt/tree/9f2863d807ecf91a374bdbecb8d01e402e90622e?recursive=true&expand=true"},
+        {"kind": "publisher-claim", "ref": "https://huggingface.co/Helsinki-NLP/opus-mt-tc-big-en-pt/raw/9f2863d807ecf91a374bdbecb8d01e402e90622e/README.md"}
+      ],
       "fallback_artifact": "qwen35-08b-q4",
-      "complements": "opus-mt-romance-en"
+      "complements": "opus-mt-romance-en",
+      "model_type": "marian"
+    },
+    {
+      "id": "opus-mt-en-pt-ct2-int8-gow-solucoes",
+      "repo": "gow-solucoes/opus-mt-en-pt-ct2",
+      "base_repo": "Helsinki-NLP/opus-mt-tc-big-en-pt",
+      "role": "translation",
+      "host": "huggingface",
+      "targets": ["pi5-4gb", "nuc-n95", "k11"],
+      "status": "research-only",
+      "proposed_pack": "optional",
+      "license": {"id": "cc-by-4.0", "review": "pending", "attribution_required": true},
+      "files": ["model.bin", "config.json", "shared_vocabulary.json", "source.spm", "target.spm"],
+      "revision": null,
+      "sha256": null,
+      "bytes": null,
+      "evidence": [
+        {"kind": "upstream-metadata", "ref": "https://huggingface.co/gow-solucoes/opus-mt-en-pt-ct2"}
+      ],
+      "fallback_artifact": "qwen35-08b-q4",
+      "complements": "opus-mt-tc-big-en-pt",
+      "model_type": "marian"
     },
     {
       "id": "opus-mt-romance-en",

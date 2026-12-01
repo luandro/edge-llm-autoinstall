@@ -1,0 +1,49 @@
+{
+  "schema": "edge-llm-translation-pack/1",
+  "id": "opus-mt-en-ptbr-ct2-int8",
+  "repo": "Helsinki-NLP/opus-mt-tc-big-en-pt",
+  "revision": "9f2863d807ecf91a374bdbecb8d01e402e90622e",
+  "model_type": "marian",
+  "quantization": "int8",
+  "direction": {"source": "en", "target": "pt-BR", "target_token": ">>pob<<"},
+  "license": {
+    "id": "cc-by-4.0",
+    "review": "pending",
+    "attribution_required": true,
+    "chain": ["Helsinki-NLP (OPUS-MT, Tiedemann et al.)"]
+  },
+  "source_files": [
+    {"name": "config.json", "bytes": null, "lfs": null, "sha256": null, "git_blob_sha1": null},
+    {"name": "generation_config.json", "bytes": null, "lfs": null, "sha256": null, "git_blob_sha1": null},
+    {"name": "model.safetensors", "bytes": null, "lfs": null, "sha256": null, "git_blob_sha1": null},
+    {"name": "source.spm", "bytes": null, "lfs": null, "sha256": null, "git_blob_sha1": null},
+    {"name": "target.spm", "bytes": null, "lfs": null, "sha256": null, "git_blob_sha1": null},
+    {"name": "tokenizer_config.json", "bytes": null, "lfs": null, "sha256": null, "git_blob_sha1": null},
+    {"name": "vocab.json", "bytes": null, "lfs": null, "sha256": null, "git_blob_sha1": null},
+    {"name": "special_tokens_map.json", "bytes": null, "lfs": null, "sha256": null, "git_blob_sha1": null},
+    {"name": "README.md", "bytes": null, "lfs": null, "sha256": null, "git_blob_sha1": null}
+  ],
+  "converter": {
+    "image": null,
+    "ctranslate2": null,
+    "build_wheels": []
+  },
+  "files": [
+    {"name": "model.bin", "role": "model", "bytes": null, "digest_kind": "sha256", "digest": null},
+    {"name": "config.json", "role": "model", "bytes": null, "digest_kind": "sha256", "digest": null},
+    {"name": "shared_vocabulary.json", "role": "model", "bytes": null, "digest_kind": "sha256", "digest": null},
+    {"name": "source.spm", "role": "source_spm", "from_source": "source.spm"},
+    {"name": "target.spm", "role": "target_spm", "from_source": "target.spm"}
+  ],
+  "wheels": [],
+  "comparator": {
+    "repo": "gow-solucoes/opus-mt-en-pt-ct2",
+    "status": "research-only",
+    "model_bin": {
+      "bytes": 235625373,
+      "sha256": "5c2b607d9f0c00e935a00a497aa4c523225288697fbca57ddb7f9ee96fe80006"
+    },
+    "source_spm_sha256": null,
+    "target_spm_sha256": null
+  }
+}
