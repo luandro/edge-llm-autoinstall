@@ -170,6 +170,23 @@ if out="$(python3 scripts/usb_manifest.py v2-rows --manifest "$tmp/bad.json" 2>/
 fi
 [[ -z "$out" ]] || { echo 'FAIL: invalid manifest wrote stdout'; exit 1; }
 echo 'PASS: v2-rows manifest/fallback/fail-closed'
+
+# Device profiles (P1): offline validator and per-device plan, no downloads.
+python3 -m py_compile scripts/usb_manifest.py tests/test_device_profiles.py
+python3 -m unittest tests.test_device_profiles >/dev/null
+echo 'PASS: device profiles unittest suite'
+python3 scripts/usb_manifest.py device-profiles validate > "$tmp/device-profiles-validate.txt"
+grep -Fq 'OK edge-device-profiles/1: 3 device profiles' <<<"$(cat "$tmp/device-profiles-validate.txt")"
+for device in pi5-4gb nuc-16gb gmktec-32gb; do
+  python3 scripts/usb_manifest.py device-plan --device "$device" > "$tmp/device-plan-$device.txt"
+  grep -Fq "device $device:" <<<"$(cat "$tmp/device-plan-$device.txt")"
+done
+echo 'PASS: device-profiles validate and per-device plan'
+# A negative: an unknown device id must fail closed.
+if python3 scripts/usb_manifest.py device-plan --device no-such-device >/dev/null 2>&1; then
+  echo 'FAIL: unknown device id should fail closed'; exit 1
+fi
+echo 'PASS: device-plan unknown id fails closed'
 # Optional K11 research bundle offline checks; no downloads/hardware needed.
 python3 -m py_compile scripts/k11_usb_pack.py scripts/serve_k11_pack.py
 k11_preview="$(python3 scripts/k11_usb_pack.py --dry-run --models bonsai,inkling,qwen)"

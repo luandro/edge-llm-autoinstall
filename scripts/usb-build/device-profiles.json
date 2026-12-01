@@ -1,0 +1,70 @@
+{
+  "schema": "edge-device-profiles/1",
+  "generated": "2026-12-01",
+  "note": "Read-only device profile map for the v3 edge appliance (P1, no downloads). Each device refers to artifact ids in scripts/usb-build/artifacts.json BY ROLE. An id is either an artifact that exists today or a candidate (parakeet-tdt-ptbr-30s-int8). The merged LFM3 Hermes GGUF (planned id lfm3-hermes-merged-q4) is NOT referenced: the primary uses the base+lora pair that exists (lfm3-17b-q4 + lfm3-hermes-lora-f16). decision_tier0_1 is the repo-built rules/TF-IDF router (planned id edge-decision-router, not an artifact), so its role list is empty. Every RAM/tok-s figure is an INFERRED budget; target_unverified is true for all three devices.",
+  "devices": {
+    "pi5-4gb": {
+      "arch": "aarch64",
+      "ram_min_gb": 4,
+      "accel": "cpu",
+      "context": 65536,
+      "swap": "zram-only",
+      "stt_chunk_seconds_max": 28,
+      "tts": "none",
+      "telegram_toolset": ["terminal"],
+      "roles": {
+        "primary_llm": ["lfm3-17b-q4", "lfm3-hermes-lora-f16"],
+        "alt_llm_a": ["qwen35-08b-q4"],
+        "alt_llm_b": ["qwen35-2b-q4"],
+        "stt_primary": ["parakeet-tdt-ptbr-30s-int8"],
+        "stt_alt": ["whisper-base"],
+        "decision_tier0_1": [],
+        "tier2_llm": []
+      },
+      "notes": "D1. Raspberry Pi 5 4 GB, CPU only. zram only (no swapfile on microSD). No resident router LLM. Gate G1 decides full Hermes vs the D1 fallback (Hermes on Qwen3.5-0.8B @64K).",
+      "target_unverified": true
+    },
+    "nuc-16gb": {
+      "arch": "x86_64",
+      "ram_min_gb": 16,
+      "accel": "cpu",
+      "context": 65536,
+      "swap": "zram+swapfile",
+      "stt_chunk_seconds_max": 28,
+      "tts": "none",
+      "telegram_toolset": ["terminal"],
+      "roles": {
+        "primary_llm": ["lfm3-17b-q4", "lfm3-hermes-lora-f16"],
+        "alt_llm_a": ["qwen35-4b-q4"],
+        "alt_llm_b": ["qwen35-2b-q4"],
+        "stt_primary": ["parakeet-tdt-ptbr-30s-int8"],
+        "stt_alt": ["whisper-base"],
+        "decision_tier0_1": [],
+        "tier2_llm": ["qwen35-08b-q4"]
+      },
+      "notes": "D2. NUC 16 GB, assumed N95/N97-class x86_64 (unconfirmed). CPU (AVX2) default; Vulkan ANV is an A/B only (planned portable Vulkan build, not an artifact). Tier 2 router LLM optional, off until eval shows a gain. zram + swapfile.",
+      "target_unverified": true
+    },
+    "gmktec-32gb": {
+      "arch": "x86_64",
+      "ram_min_gb": 32,
+      "accel": "vulkan",
+      "context": 65536,
+      "swap": "zram+swapfile",
+      "stt_chunk_seconds_max": 28,
+      "tts": "none",
+      "telegram_toolset": ["terminal"],
+      "roles": {
+        "primary_llm": ["gemma-4-e4b-q4"],
+        "alt_llm_a": ["lfm3-17b-q4", "lfm3-hermes-lora-f16"],
+        "alt_llm_b": ["qwen35-4b-q4"],
+        "stt_primary": ["parakeet-tdt-ptbr-30s-int8"],
+        "stt_alt": ["whisper-base"],
+        "decision_tier0_1": [],
+        "tier2_llm": ["qwen35-08b-q4"]
+      },
+      "notes": "D3. GMKtec 32 GB, assumed K11 Ryzen 9 8945HS / Radeon 780M (unconfirmed). Vulkan RADV needs a planned portable Vulkan llama-server (not an artifact). Tier 2 router LLM runs on CPU while the main LLM is on the iGPU. zram + swapfile.",
+      "target_unverified": true
+    }
+  }
+}
