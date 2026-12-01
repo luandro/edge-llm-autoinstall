@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import tempfile
 import unittest
 import unittest.mock
@@ -749,6 +750,20 @@ class TestBuilderRunnerParity(unittest.TestCase):
         self.assertFalse(self._builder_ok())
         self.assertFalse(self._runner_ok())
 
+    def test_both_fixed_outputs_missing_with_rows_parity(self):
+        # Review (whole class): removing BOTH fixed runtime outputs
+        # (run/transcribe.py and NOTICES/ATTRIBUTION.txt) together with their
+        # checksum rows must fail closed in the builder AND the runner, so the
+        # two verifiers stay in agreement.
+        (self.fx.pack / "run" / "transcribe.py").unlink()
+        (self.fx.pack / "NOTICES" / "ATTRIBUTION.txt").unlink()
+        kept = [ln for ln in (self.fx.pack / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+                if "run/transcribe.py" not in ln and "NOTICES/ATTRIBUTION.txt" not in ln]
+        (self.fx.pack / "SHA256SUMS").write_text("\n".join(kept) + "\n", encoding="utf-8")
+        self._assert_parity()
+        self.assertFalse(self._builder_ok())
+        self.assertFalse(self._runner_ok())
+
 
 class TestUnsafeWheel(unittest.TestCase):
     def setUp(self):
@@ -817,6 +832,316 @@ class TestManifestOutputUnchanged(unittest.TestCase):
         artifacts = usb_manifest.validate_manifest(data)
         self.assertEqual(len(artifacts), 7)
         self.assertIsInstance(data.get("note"), str)
+
+
+class TestFinalizePackPublication(unittest.TestCase):
+    """A cached build must only print 'Published' for a clean pack.
+
+    _finalize_pack writes SHA256SUMS from the allowed inventory and then runs
+    verify_pack before the caller prints 'Published'. A cached stray file or a
+    leftover .part (even under the allowed NOTICES/ prefix) must fail the build
+    so 'Published' never prints; a clean pack still publishes.
+    """
+
+    def _full_lock(self, fx):
+        files = [dict(e) for e in fx.lock["files"]]
+        wheels = []
+        for w in fx.lock["wheels"]:
+            w = dict(w)
+            w["url"] = "https://example.invalid/" + w["filename"]
+            wheels.append(w)
+        return {
+            "id": "parakeet-tdt-ptbr-30s-int8",
+            "repo": "alefiury/parakeet-tdt-v3-ptBR-30s-onnx",
+            "revision": "a" * 40,
+            "model_type": "nemo-conformer-tdt",
+            "quantization": "int8",
+            "load_model": "nemo-conformer-tdt",
+            "license": {"id": "cc-by-4.0", "review": "pending", "chain": ["cc-by-4.0"]},
+            "files": files,
+            "wheels": wheels,
+        }
+
+    def _build_case(self, mutate):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        fx = PackFixture(root)  # supplies the lock + model/wheel bytes
+        staging = root / "staging"
+        staging.mkdir()
+        lock = self._full_lock(fx)
+        if mutate is not None:
+            mutate(staging / build_mod.PACK_NAME)
+        args = build_mod.argparse.Namespace(
+            staging=str(staging), dry_run=False, verify_only=False, yes=True)
+
+        def fake_fetch(url, dest, expected_bytes, expected_hash, kind):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if kind == "gitblob":
+                dest.write_bytes(fx.model_bytes)
+                return sha256_bytes(fx.model_bytes)
+            dest.write_bytes(fx.model_bytes if dest.name == "encoder-model.int8.onnx"
+                             else fx.wheel_bytes)
+            return expected_hash
+
+        buf = io.StringIO()
+        err = None
+        with contextlib.redirect_stdout(buf):
+            with unittest.mock.patch.object(build_mod, "load_lock", lambda: lock), \
+                    unittest.mock.patch.object(build_mod, "fetch_file", fake_fetch), \
+                    unittest.mock.patch.object(
+                        build_mod.shutil, "disk_usage",
+                        lambda p: type("D", (), {"free": 10 ** 12})()), \
+                    unittest.mock.patch.object(build_mod.os, "geteuid", lambda: 1):
+                try:
+                    build_mod.build(args)
+                except SystemExit as exc:
+                    err = exc
+        return buf.getvalue(), err
+
+    @staticmethod
+    def _m_stray(pack):
+        (pack / "model").mkdir(parents=True, exist_ok=True)
+        (pack / "model" / "stray.bin").write_bytes(b"stray")
+
+    @staticmethod
+    def _m_model_part(pack):
+        (pack / "model").mkdir(parents=True, exist_ok=True)
+        (pack / "model" / "encoder-model.int8.onnx.part").write_bytes(b"partial")
+
+    @staticmethod
+    def _m_notices_part(pack):
+        # A leftover .part under the allowed NOTICES/ prefix (is_allowed() is
+        # True via the prefix) must still fail: it has no checksum row.
+        (pack / "NOTICES").mkdir(parents=True, exist_ok=True)
+        (pack / "NOTICES" / "leftover.part").write_bytes(b"partial")
+
+    def test_only_clean_pack_prints_published(self):
+        table = [
+            ("clean", None, True),
+            ("stray", self._m_stray, False),
+            ("model_part", self._m_model_part, False),
+            ("notices_part", self._m_notices_part, False),
+        ]
+        for name, mutate, publishes in table:
+            with self.subTest(case=name):
+                out, err = self._build_case(mutate)
+                self.assertEqual("Published" in out, publishes, out)
+                self.assertEqual(err is None, publishes, out + str(err))
+
+
+class TestVerifierContainment(unittest.TestCase):
+    """Both verifiers reject off-pack metadata/listed/locked entries before
+    any content access (read/hash), proven with a read/hash spy.
+
+    Each scenario plants an external file whose bytes MATCH the digest the
+    verifier would otherwise accept, so only the path guard prevents a read.
+    The spy records every path that is read or hashed; the external marker must
+    never appear, proving rejection happens before content access.
+    """
+
+    def _fresh(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        fx = PackFixture(tmp.name)
+        saved = (transcribe_mod.PACK, transcribe_mod.WHEELS, transcribe_mod.MODEL_DIR)
+        transcribe_mod.PACK = fx.pack
+        transcribe_mod.WHEELS = fx.pack / "wheels"
+        transcribe_mod.MODEL_DIR = fx.pack / "model"
+
+        def restore():
+            (transcribe_mod.PACK, transcribe_mod.WHEELS, transcribe_mod.MODEL_DIR) = saved
+
+        self.addCleanup(restore)
+        return fx, Path(tmp.name)
+
+    @staticmethod
+    def _expect_exit(fn):
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                fn()
+        except SystemExit:
+            return True
+        return False
+
+    def _run_case(self, mutate):
+        fx, root = self._fresh()
+        marker = mutate(fx, root)
+        accessed = []
+        orig_rt = Path.read_text
+        orig_bh, orig_gh = build_mod.sha256_file, build_mod.git_blob_sha1
+        orig_th, orig_tg = transcribe_mod.sha256_file, transcribe_mod.git_blob_sha1
+
+        def spy_rt(path, *a, **k):
+            accessed.append(str(path))
+            return orig_rt(path, *a, **k)
+
+        def wrap(orig):
+            def inner(path):
+                accessed.append(str(path))
+                return orig(path)
+            return inner
+
+        with unittest.mock.patch.object(Path, "read_text", spy_rt), \
+                unittest.mock.patch.object(build_mod, "sha256_file", wrap(orig_bh)), \
+                unittest.mock.patch.object(build_mod, "git_blob_sha1", wrap(orig_gh)), \
+                unittest.mock.patch.object(transcribe_mod, "sha256_file", wrap(orig_th)), \
+                unittest.mock.patch.object(transcribe_mod, "git_blob_sha1", wrap(orig_tg)):
+            builder_rejected = self._expect_exit(lambda: build_mod.verify_pack(fx.pack, fx.lock))
+            runner_rejected = self._expect_exit(lambda: transcribe_mod.verify_pack())
+        return builder_rejected, runner_rejected, accessed, marker
+
+    def _assert_case(self, mutate):
+        builder_rejected, runner_rejected, accessed, marker = self._run_case(mutate)
+        self.assertTrue(builder_rejected, "builder accepted an off-pack entry")
+        self.assertTrue(runner_rejected, "runner accepted an off-pack entry")
+        self.assertNotIn(marker, accessed,
+                         f"content of {marker} was accessed before rejection: {accessed}")
+
+    def test_offpack_metadata(self):
+        # SHA256SUMS itself is a symlink to an external file with valid content.
+        def mutate(fx, root):
+            ext = root / "external-sums.txt"
+            ext.write_text((fx.pack / "SHA256SUMS").read_text(encoding="utf-8"), encoding="utf-8")
+            (fx.pack / "SHA256SUMS").unlink()
+            (fx.pack / "SHA256SUMS").symlink_to(ext)
+            return "external-sums.txt"
+
+        self._assert_case(mutate)
+
+    def test_listed_parent_traversal(self):
+        # A listed row with a parent-traversal component and matching bytes.
+        def mutate(fx, root):
+            ext = root / "external-secret.bin"
+            ext.write_bytes(b"secret")
+            with (fx.pack / "SHA256SUMS").open("a", encoding="utf-8") as fh:
+                fh.write(f"{sha256_bytes(b'secret')}  ../external-secret.bin\n")
+            return "external-secret.bin"
+
+        self._assert_case(mutate)
+
+    def test_listed_absolute(self):
+        # A listed row with an absolute path and matching bytes.
+        def mutate(fx, root):
+            ext = root / "external-secret.bin"
+            ext.write_bytes(b"secret")
+            with (fx.pack / "SHA256SUMS").open("a", encoding="utf-8") as fh:
+                fh.write(f"{sha256_bytes(b'secret')}  {ext}\n")
+            return "external-secret.bin"
+
+        self._assert_case(mutate)
+
+    def test_locked_symlink_with_row(self):
+        # A locked model file that is a symlink to matching external bytes, row kept.
+        def mutate(fx, root):
+            ext = root / "external-model.bin"
+            ext.write_bytes(fx.model_bytes)
+            model = fx.pack / "model" / "encoder-model.int8.onnx"
+            model.unlink()
+            model.symlink_to(ext)
+            return "external-model.bin"
+
+        self._assert_case(mutate)
+
+    def test_locked_symlink_without_row(self):
+        # Same symlink, but the row is removed: rejected by the row requirement
+        # before any content access.
+        def mutate(fx, root):
+            ext = root / "external-model.bin"
+            ext.write_bytes(fx.model_bytes)
+            model = fx.pack / "model" / "encoder-model.int8.onnx"
+            model.unlink()
+            model.symlink_to(ext)
+            kept = [ln for ln in (fx.pack / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+                    if "model/encoder-model.int8.onnx" not in ln]
+            (fx.pack / "SHA256SUMS").write_text("\n".join(kept) + "\n", encoding="utf-8")
+            return "external-model.bin"
+
+        self._assert_case(mutate)
+
+
+class TestRehearsalPaths(unittest.TestCase):
+    """rehearse-parakeet.sh resolves --pack/--kit from the caller's CWD and
+    mounts canonical read-only sources with --network none, failing before
+    docker when samples are missing."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.docker_log = self.root / "docker.log"
+        stub = self.bin / "docker"
+        stub.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$DOCKER_LOG"\nexit 0\n',
+                        encoding="utf-8")
+        stub.chmod(0o755)
+        self.script = STT / "rehearse-parakeet.sh"
+        self.pack = self.root / "pack"
+        self.pack.mkdir()
+        (self.pack / "SHA256SUMS").write_text("", encoding="utf-8")
+        self.kit = self.root / "kit"
+        self.samples = self.kit / "samples"
+        self.samples.mkdir(parents=True)
+        (self.samples / "sample-pt.wav").write_bytes(b"RIFF0000WAVE")
+        (self.samples / "SHA256SUMS").write_text(
+            f"{sha256_bytes(b'RIFF0000WAVE')}  sample-pt.wav\n", encoding="utf-8")
+        self.caller = self.root / "caller"
+        self.caller.mkdir()
+
+    def _env(self):
+        env = dict(os.environ)
+        env["PATH"] = f"{self.bin}{os.pathsep}{env.get('PATH', '')}"
+        env["DOCKER_LOG"] = str(self.docker_log)
+        return env
+
+    def _run(self, args):
+        return subprocess.run(["bash", str(self.script)] + args, cwd=str(self.caller),
+                              env=self._env(), capture_output=True, text=True)
+
+    def _run_line(self):
+        if not self.docker_log.exists():
+            return None
+        for line in self.docker_log.read_text(encoding="utf-8").splitlines():
+            if line.startswith("run "):
+                return line
+        return None
+
+    def _assert_mounts(self, line):
+        self.assertIsNotNone(line, "docker run was not invoked")
+        self.assertIn("--network none", line)
+        self.assertIn(f"source={self.pack.resolve()}", line)
+        self.assertIn(f"source={self.samples.resolve()}", line)
+        self.assertIn("target=/pack,readonly", line)
+        self.assertIn("target=/samples,readonly", line)
+
+    def test_relative_pack_and_kit_from_caller(self):
+        res = self._run(["--pack", "../pack", "--kit", "../kit"])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self._assert_mounts(self._run_line())
+
+    def test_absolute_pack_and_kit(self):
+        res = self._run(["--pack", str(self.pack), "--kit", str(self.kit)])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self._assert_mounts(self._run_line())
+
+    def test_symlinked_kit_resolves_canonical(self):
+        link = self.root / "kitlink"
+        link.symlink_to(self.kit, target_is_directory=True)
+        res = self._run(["--pack", str(self.pack), "--kit", str(link)])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        line = self._run_line()
+        self._assert_mounts(line)
+        # The mount source is the canonical samples dir, not the symlink path.
+        self.assertIn(f"source={self.samples.resolve()}", line)
+        self.assertNotIn(f"source={link}", line)
+
+    def test_missing_samples_fails_before_docker(self):
+        badkit = self.root / "badkit"
+        badkit.mkdir()
+        res = self._run(["--pack", str(self.pack), "--kit", str(badkit)])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self._run_line(), None)
 
 
 if __name__ == "__main__":

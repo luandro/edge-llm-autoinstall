@@ -2,7 +2,6 @@
 # Offline Parakeet STT rehearsal. Read-only pack + samples, --network none.
 # Does not change host services, the frozen kit, or any prepared USB.
 set -Eeuo pipefail
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 pack="" kit="" plat=amd64
 while (($#)); do
@@ -26,6 +25,9 @@ if [[ -z "$kit" ]]; then
   kit=/home/luandro/edge-workshop-kit-archive/edge-llm-usb
 fi
 samples="$kit/samples"
+# Resolve the sample dir (relative --kit resolves from the caller's CWD) before
+# the checksum check and the docker bind mount, so both use a canonical path.
+samples="$(realpath -e -- "$samples")"
 [[ -f "$samples/SHA256SUMS" ]] || { echo "No sample checksums at $samples" >&2; exit 1; }
 ( cd "$samples" && sha256sum --strict -c SHA256SUMS >/dev/null )
 

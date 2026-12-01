@@ -105,7 +105,7 @@ def pack_json_problems(pack, lock):
     a pack the runner rejects (the omitted model becomes EXTRA). Compare the two
     inventories and pinned digests here so a divergent PACK.json fails closed.
     """
-    path = pack / "PACK.json"
+    path = _pack_path(pack, "PACK.json")
     if not path.is_file():
         return [f"pack.json missing: {path}"]
     try:
@@ -219,6 +219,24 @@ def is_within(root, candidate):
         return True
     except ValueError:
         return False
+
+
+def _pack_path(pack, rel):
+    """Resolve a pack-relative entry, rejecting before any content access.
+
+    Rejects absolute entries and any entry with a parent-traversal component,
+    then resolves the path and rejects anything that lands outside the pack
+    root (e.g. a symlink that redirects a listed/locked file off-pack). The
+    guard runs before the caller reads or hashes the file, so a malicious entry
+    can never reach content. `pack` must already be resolved.
+    """
+    pure = Path(rel)
+    if pure.is_absolute() or ".." in pure.parts:
+        fail(f"unsafe pack path: {rel}")
+    resolved = (pack / rel).resolve()
+    if not resolved.is_relative_to(pack):
+        fail(f"pack path escapes the pack: {rel}")
+    return resolved
 
 
 def refuse_unsafe_staging(staging):
@@ -470,18 +488,35 @@ def build(args):
         fail(f"PACK.json does not match lock: {problem}")
 
     # SHA256SUMS covers every published file (model, wheels, run, notices).
-    lines = []
-    for path in sorted(pack.rglob("*")):
-        if path.is_file() and path.name != "SHA256SUMS" and path.suffix != ".part":
-            rel = path.relative_to(pack).as_posix()
-            lines.append(f"{sha256_file(path)}  {rel}")
-    safe_publish_text(pack / "SHA256SUMS", "\n".join(lines) + "\n")
+    _finalize_pack(pack, lock)
     print(f"Published {PACK_NAME} at {pack}.")
     print(f"To verify offline: python3 {Path(__file__).name} --staging '{staging}' --verify-only")
 
 
+def _finalize_pack(pack, lock):
+    """Write SHA256SUMS from the allowed inventory, then verify before publishing.
+
+    Rows are generated only for canonical allowed paths (never from a stray file
+    discovered on disk), and each path is resolved and containment-checked
+    before it is hashed. After the manifest is written, verify_pack() runs so a
+    cached stray file or a leftover .part (even under the allowed NOTICES/ prefix)
+    fails the build before "Published" is printed; a clean pack still passes.
+    """
+    lines = []
+    for rel in sorted(canonical_allowed(lock)):
+        if rel == "SHA256SUMS":
+            # SHA256SUMS is the manifest itself; it needs no row of its own.
+            continue
+        path = _pack_path(pack, rel)
+        if path.is_file():
+            lines.append(f"{sha256_file(path)}  {rel}")
+    safe_publish_text(pack / "SHA256SUMS", "\n".join(lines) + "\n")
+    verify_pack(pack, lock)
+
+
 def verify_pack(pack, lock):
-    sums = pack / "SHA256SUMS"
+    pack = Path(pack).resolve()
+    sums = _pack_path(pack, "SHA256SUMS")
     if not sums.is_file():
         fail(f"missing {sums}")
     recorded = {}
@@ -505,9 +540,11 @@ def verify_pack(pack, lock):
         print(f"PACK.JSON MISMATCH {problem}")
         problems += 1
 
-    # 1) Every file listed in SHA256SUMS must exist and match its digest.
+    # 1) Every file listed in SHA256SUMS must exist, stay inside the pack, and
+    #    match its digest. The path guard rejects absolute/parent-traversal and
+    #    off-pack (symlink-escaped) entries before the file is read or hashed.
     for rel, digest in recorded.items():
-        path = pack / rel
+        path = _pack_path(pack, rel)
         if not path.is_file():
             print(f"MISSING {rel}")
             problems += 1
@@ -561,7 +598,11 @@ def verify_pack(pack, lock):
             problems += 1
 
     for rel, (size, kind, digest) in expected.items():
-        path = pack / rel
+        if rel not in recorded:
+            # The missing row is already reported in step 3; never stat/hash a
+            # locked file that has no checksum row.
+            continue
+        path = _pack_path(pack, rel)
         if not path.is_file():
             print(f"MISSING {rel}")
             problems += 1

@@ -37,6 +37,24 @@ def fail(message):
     raise SystemExit(f"[stt-transcribe] ERROR: {message}")
 
 
+def _pack_path(pack, rel):
+    """Resolve a pack-relative entry, rejecting before any content access.
+
+    Rejects absolute entries and any entry with a parent-traversal component,
+    then resolves the path and rejects anything that lands outside the pack
+    root (e.g. a symlink that redirects a listed/locked file off-pack). The
+    guard runs before the caller reads or hashes the file, so a malicious entry
+    can never reach content. `pack` must already be resolved.
+    """
+    pure = Path(rel)
+    if pure.is_absolute() or ".." in pure.parts:
+        fail(f"unsafe pack path: {rel}")
+    resolved = (pack / rel).resolve()
+    if not resolved.is_relative_to(pack):
+        fail(f"pack path escapes the pack: {rel}")
+    return resolved
+
+
 def sha256_file(path):
     h = hashlib.sha256()
     with path.open("rb") as stream:
@@ -63,8 +81,8 @@ def wheel_target_dir(wheel):
     return [(a, p) for a in arches for p in pythons]
 
 
-def load_pack_json():
-    path = PACK / "PACK.json"
+def load_pack_json(pack):
+    path = _pack_path(pack, "PACK.json")
     if not path.is_file():
         fail(f"missing {path}")
     try:
@@ -110,7 +128,8 @@ def wheel_filename_duplicates(wheels):
 
 
 def verify_pack():
-    pack_json = load_pack_json()
+    pack = PACK.resolve()
+    pack_json = load_pack_json(pack)
     # Reject duplicate wheel filenames before deriving the allowed set: a
     # repeated filename (even for another target) would otherwise collapse in
     # the builder's filename-keyed normalization while the runner expands every
@@ -118,7 +137,7 @@ def verify_pack():
     for fn in sorted(wheel_filename_duplicates(pack_json.get("wheels", []))):
         fail(f"pack.json lists wheel {fn} more than once")
     allowed = locked_paths(pack_json) | set(FIXED_OUTPUT_FILES)
-    sums = PACK / "SHA256SUMS"
+    sums = _pack_path(pack, "SHA256SUMS")
     if not sums.is_file():
         fail(f"missing {sums}")
     recorded = {}
@@ -133,15 +152,12 @@ def verify_pack():
         recorded[rel] = digest
 
     # 1) Every file listed in SHA256SUMS must exist, stay inside the pack, and
-    #    match its digest.
+    #    match its digest. The path guard rejects absolute/parent-traversal and
+    #    off-pack (symlink-escaped) entries before the file is read or hashed.
     for rel, digest in recorded.items():
-        path = PACK / rel
-        # Refuse to read through a symlink that leaves the pack.
+        path = _pack_path(pack, rel)
         if not path.is_file():
             fail(f"missing pack file: {rel}")
-        resolved = path.resolve()
-        if not resolved.is_relative_to(PACK):
-            fail(f"pack file escapes the pack: {rel}")
         if sha256_file(path) != digest:
             fail(f"checksum mismatch: {rel}")
 
@@ -161,7 +177,10 @@ def verify_pack():
             rel = f"wheels/{arch}/{py}/{wheel['filename']}"
             expected[rel] = (wheel["bytes"], "sha256", wheel["sha256"])
     for rel, (size, kind, digest) in expected.items():
-        path = PACK / rel
+        if rel not in recorded:
+            # Never stat/hash a locked file that has no checksum row.
+            fail(f"missing SHA256SUMS row: {rel}")
+        path = _pack_path(pack, rel)
         if not path.is_file():
             fail(f"missing pack file: {rel}")
         if path.stat().st_size != size:
@@ -179,7 +198,7 @@ def verify_pack():
     for rel in FIXED_OUTPUT_FILES:
         if rel == "SHA256SUMS":
             continue
-        if not (PACK / rel).is_file():
+        if not (pack / rel).is_file():
             fail(f"missing pack file: {rel}")
         if rel not in recorded:
             fail(f"missing SHA256SUMS row: {rel}")
@@ -188,10 +207,10 @@ def verify_pack():
     #    builder output. The allowed set is derived from PACK.json and the fixed
     #    files, never from SHA256SUMS, so an extra file cannot be smuggled in by
     #    adding its digest to the manifest.
-    for path in sorted(PACK.rglob("*")):
+    for path in sorted(pack.rglob("*")):
         if not path.is_file():
             continue
-        rel = path.relative_to(PACK).as_posix()
+        rel = path.relative_to(pack).as_posix()
         if is_allowed(rel, allowed):
             continue
         fail(f"extra file not allowed: {rel}")
@@ -204,10 +223,10 @@ def verify_pack():
     # 5) Every present allowed file except SHA256SUMS itself must carry a row.
     #    Dropping the row for a fixed output (PACK.json, run/transcribe.py, a
     #    NOTICES file) fails closed, mirroring the builder exactly.
-    for path in sorted(PACK.rglob("*")):
+    for path in sorted(pack.rglob("*")):
         if not path.is_file():
             continue
-        rel = path.relative_to(PACK).as_posix()
+        rel = path.relative_to(pack).as_posix()
         if rel == "SHA256SUMS" or not is_allowed(rel, allowed):
             continue
         if rel not in recorded:
