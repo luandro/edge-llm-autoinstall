@@ -27,7 +27,7 @@ PT_KEYWORDS = ("reunião", "sexta", "nove")
 # Fixed builder outputs that ship inside the pack besides the locked model/wheel
 # inventory. Mirrors build_parakeet_pack.FIXED_OUTPUT_FILES/PREFIXES so the
 # shipped verifier and the builder's --verify-only agree exactly.
-FIXED_OUTPUT_FILES = ("PACK.json", "SHA256SUMS", "run/transcribe.py")
+FIXED_OUTPUT_FILES = ("PACK.json", "SHA256SUMS", "run/transcribe.py", "NOTICES/ATTRIBUTION.txt")
 FIXED_OUTPUT_PREFIXES = ("NOTICES/",)
 WHEEL_ARCHES = ("x86_64", "aarch64")
 WHEEL_PYTHONS = ("cp311", "cp312", "cp313")
@@ -169,6 +169,20 @@ def verify_pack():
         actual = sha256_file(path) if kind == "sha256" else git_blob_sha1(path)
         if actual != digest:
             fail(f"checksum mismatch: {rel}")
+
+    # 2b) The fixed runtime outputs (PACK.json, run/transcribe.py,
+    #     NOTICES/ATTRIBUTION.txt) must exist AND carry a checksum row
+    #     independently of what rglob discovers. A symlinked run/ would let
+    #     is_file() follow the link (existence passes) while rglob skips the
+    #     symlinked dir (the missing row is never caught), so require every
+    #     fixed output present AND `rel in recorded` here. Mirrors the builder.
+    for rel in FIXED_OUTPUT_FILES:
+        if rel == "SHA256SUMS":
+            continue
+        if not (PACK / rel).is_file():
+            fail(f"missing pack file: {rel}")
+        if rel not in recorded:
+            fail(f"missing SHA256SUMS row: {rel}")
 
     # 3) Reject any file on disk that is neither locked inventory nor a fixed
     #    builder output. The allowed set is derived from PACK.json and the fixed

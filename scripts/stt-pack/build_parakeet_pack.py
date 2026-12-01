@@ -34,8 +34,10 @@ WHEEL_ARCHES = ("x86_64", "aarch64")
 WHEEL_PYTHONS = ("cp311", "cp312", "cp313")
 # Files the builder itself publishes besides the locked model/wheel inventory.
 # verify-only derives the allowed path set from the lock plus these fixed
-# outputs; SHA256SUMS never expands the allowed set.
-FIXED_OUTPUT_FILES = ("PACK.json", "SHA256SUMS", "run/transcribe.py")
+# outputs; SHA256SUMS never expands the allowed set. NOTICES/ATTRIBUTION.txt is
+# listed explicitly (not only via FIXED_OUTPUT_PREFIXES) because the lock marks
+# attribution required, so it must be present AND carry a checksum row.
+FIXED_OUTPUT_FILES = ("PACK.json", "SHA256SUMS", "run/transcribe.py", "NOTICES/ATTRIBUTION.txt")
 FIXED_OUTPUT_PREFIXES = ("NOTICES/",)
 
 
@@ -257,20 +259,57 @@ def _refuse_protected_destination(label, path):
     return resolved
 
 
-def refuse_unsafe_outputs(pack, lock):
-    """Validate the pack dir and every output component before any write.
+def _output_paths(pack, lock):
+    """Every directory and file path the builder creates or writes.
 
-    Resolves the pack directory and each output subdirectory (model/, the
-    per-target wheels/ tree, run/, NOTICES/) with realpath and rejects any that
-    resolves into the frozen kit, a prepared USB, or the repository. A symlink
-    component is refused outright: even one pointing at a safe location today
-    could be retargeted, and following it would let writes escape the pack.
+    Covers the whole write surface, not just the top-level dirs: the pack dir,
+    model/ and each model file, the full wheels/ tree including each
+    intermediate wheels/<arch> parent and each wheels/<arch>/<py> target and
+    wheel file, run/ and the shipped runner, NOTICES/ and the attribution file,
+    and the top-level PACK.json and SHA256SUMS. Every file path is paired with
+    its sibling <name>.part path, because the builder downloads and publishes
+    through a .part file before renaming it into place. A symlink at any of
+    these (or a .part that resolves into a protected tree) would let a write
+    escape the pack, so all of them must be validated before any write.
     """
-    components = [pack, pack / "model", pack / "wheels", pack / "run", pack / "NOTICES"]
+    dirs = [pack, pack / "model", pack / "wheels", pack / "run", pack / "NOTICES"]
+    files = []
+    for entry in lock["files"]:
+        files.append(pack / "model" / entry["name"])
+    arches = []
     for wheel in lock["wheels"]:
         for arch, py in wheel_target_dir(pack, wheel):
-            components.append(pack / "wheels" / arch / py)
-    for component in components:
+            if arch not in arches:
+                arches.append(arch)
+            files.append(pack / "wheels" / arch / py / wheel["filename"])
+    # Each intermediate wheels/<arch> parent is its own write component.
+    for arch in arches:
+        dirs.append(pack / "wheels" / arch)
+    files.append(pack / "run" / "transcribe.py")
+    files.append(pack / "NOTICES" / "ATTRIBUTION.txt")
+    files.append(pack / "PACK.json")
+    files.append(pack / "SHA256SUMS")
+    # Pair every file with the sibling .part path the builder writes through.
+    partials = [f.with_name(f.name + ".part") for f in files]
+    return dirs, files + partials
+
+
+def refuse_unsafe_outputs(pack, lock):
+    """Validate every directory and file path the builder writes before any write.
+
+    Resolves the pack dir, each output directory (model/, the full wheels/ tree
+    including each intermediate wheels/<arch> parent and per-target dir, run/,
+    NOTICES/) and every file within them (each model file, each wheel file,
+    run/transcribe.py, NOTICES/ATTRIBUTION.txt, PACK.json, SHA256SUMS) plus each
+    matching .part path, and rejects any that is a symlink or resolves into the
+    frozen kit, a prepared USB, or the repository. A symlink component is
+    refused outright: even one pointing at a safe location today could be
+    retargeted, and following it would let writes escape the pack. Checking
+    file and .part paths closes the gap where a symlinked file (not dir) would
+    otherwise be followed by copyfile/write_text/download.
+    """
+    dirs, files = _output_paths(pack, lock)
+    for component in dirs + files:
         # Refuse a symlinked component outright, before resolving it.
         if component.is_symlink():
             fail(f"refuse symlinked output component: {component}")
@@ -498,14 +537,20 @@ def verify_pack(pack, lock):
     # 3b) The fixed runtime outputs (PACK.json, run/transcribe.py, NOTICES/*)
     #     must exist AND carry a checksum row independently of what is discovered
     #     on disk. Steps 1 and 6 only check fixed outputs that happen to be
-    #     present, so removing run/transcribe.py AND its row would otherwise let
-    #     --verify-only report success. Require every fixed output present here.
+    #     present, and step 6's rglob skips symlinked directories: with a
+    #     symlinked run/, is_file() follows the link (existence passes) while
+    #     rglob never descends into it (the missing row is not caught). Require
+    #     every fixed output present AND `rel in recorded` here so a symlinked
+    #     run/ cannot pass without its row.
     for rel in FIXED_OUTPUT_FILES:
         if rel == "SHA256SUMS":
             # SHA256SUMS is the manifest itself; it needs no row of its own.
             continue
         if not (pack / rel).is_file():
             print(f"MISSING {rel}")
+            problems += 1
+        if rel not in recorded:
+            print(f"MISSING SHA256SUMS ROW {rel}")
             problems += 1
 
     for rel, (size, kind, digest) in expected.items():

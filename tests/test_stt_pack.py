@@ -203,6 +203,105 @@ class TestStagingRejection(unittest.TestCase):
             (pack / sub).mkdir(parents=True)
         self.assertIsNone(build_mod.refuse_unsafe_outputs(pack, build_mod.load_lock()))
 
+    def _base_pack(self):
+        # A real pack tree with every directory the builder writes present.
+        staging = self.root / "staging"
+        pack = staging / build_mod.PACK_NAME
+        for sub in ("model", "run", "NOTICES", "wheels/x86_64/cp311"):
+            (pack / sub).mkdir(parents=True)
+        return pack
+
+    def test_symlinked_wheels_arch_parent_refused(self):
+        # Review (sol): the per-target dir was checked but its wheels/<arch>
+        # parent was not. A symlink at wheels/<arch> must be refused.
+        pack = self._base_pack()
+        (pack / "wheels" / "x86_64" / "cp311").rmdir()
+        (pack / "wheels" / "x86_64").rmdir()
+        (pack / "wheels" / "x86_64").symlink_to(REPO, target_is_directory=True)
+        with self.assertRaises(SystemExit) as ctx:
+            build_mod.refuse_unsafe_outputs(pack, build_mod.load_lock())
+        self.assertIn("symlinked output component", str(ctx.exception))
+
+    def test_symlinked_model_file_refused(self):
+        # Review (opus): file paths inside the dirs were never checked. A
+        # symlink at a model file path must be refused before fetch_file writes.
+        pack = self._base_pack()
+        (pack / "model" / "encoder-model.int8.onnx").symlink_to(REPO / "README.md")
+        with self.assertRaises(SystemExit) as ctx:
+            build_mod.refuse_unsafe_outputs(pack, build_mod.load_lock())
+        self.assertIn("symlinked output component", str(ctx.exception))
+
+    def test_symlinked_run_transcribe_refused(self):
+        # A symlink at run/transcribe.py would be followed by shutil.copyfile.
+        pack = self._base_pack()
+        (pack / "run" / "transcribe.py").symlink_to(REPO / "README.md")
+        with self.assertRaises(SystemExit) as ctx:
+            build_mod.refuse_unsafe_outputs(pack, build_mod.load_lock())
+        self.assertIn("symlinked output component", str(ctx.exception))
+
+    def test_symlinked_part_path_refused(self):
+        # A symlink at a .part path would be followed by download/write_text.
+        pack = self._base_pack()
+        (pack / "model" / "encoder-model.int8.onnx.part").symlink_to(REPO / "README.md")
+        with self.assertRaises(SystemExit) as ctx:
+            build_mod.refuse_unsafe_outputs(pack, build_mod.load_lock())
+        self.assertIn("symlinked output component", str(ctx.exception))
+
+    def test_symlinked_pack_json_refused(self):
+        # PACK.json is written via safe_publish_text through a .part file.
+        pack = self._base_pack()
+        (pack / "PACK.json").symlink_to(REPO / "README.md")
+        with self.assertRaises(SystemExit) as ctx:
+            build_mod.refuse_unsafe_outputs(pack, build_mod.load_lock())
+        self.assertIn("symlinked output component", str(ctx.exception))
+
+
+class TestSymlinkedRunMissingRow(unittest.TestCase):
+    """A symlinked run/ must fail closed in BOTH verifiers when its row is gone.
+
+    is_file() follows the symlinked dir so the existence check passes, while
+    rglob('*') skips symlinked dirs so the missing checksum row is never
+    discovered. The fixed-output loop must require `rel in recorded` to close
+    this gap in the builder and the shipped runner alike.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.fx = PackFixture(self.tmp.name)
+        self.lock = self.fx.lock
+        # Point run/ at an external dir that still holds a transcribe.py, so the
+        # existence check passes while the row is removed.
+        self.external = Path(self.tmp.name) / "external-run"
+        self.external.mkdir()
+        (self.external / "transcribe.py").write_text("# external runner\n", encoding="utf-8")
+        (self.fx.pack / "run" / "transcribe.py").unlink()
+        (self.fx.pack / "run").rmdir()
+        (self.fx.pack / "run").symlink_to(self.external, target_is_directory=True)
+        kept = [ln for ln in (self.fx.pack / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+                if "run/transcribe.py" not in ln]
+        (self.fx.pack / "SHA256SUMS").write_text("\n".join(kept) + "\n", encoding="utf-8")
+        self._saved = (transcribe_mod.PACK, transcribe_mod.WHEELS, transcribe_mod.MODEL_DIR)
+        transcribe_mod.PACK = self.fx.pack
+        transcribe_mod.WHEELS = self.fx.pack / "wheels"
+        transcribe_mod.MODEL_DIR = self.fx.pack / "model"
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        (transcribe_mod.PACK, transcribe_mod.WHEELS, transcribe_mod.MODEL_DIR) = self._saved
+
+    def test_builder_rejects_symlinked_run_missing_row(self):
+        buf = io.StringIO()
+        with self.assertRaises(SystemExit) as ctx:
+            with contextlib.redirect_stdout(buf):
+                build_mod.verify_pack(self.fx.pack, self.lock)
+        self.assertIn("sha256sums row", (buf.getvalue() + str(ctx.exception)).lower())
+
+    def test_runner_rejects_symlinked_run_missing_row(self):
+        with self.assertRaises(SystemExit) as ctx:
+            transcribe_mod.verify_pack()
+        self.assertIn("sha256sums row", str(ctx.exception).lower())
+
 
 class TestGitBlob(unittest.TestCase):
     def setUp(self):
