@@ -84,12 +84,15 @@ def model_inventory_problems(rows):
     role/mapping mismatch is a problem. Shared by both verifiers.
     """
     problems = []
-    names = [r.get("name") for r in rows]
+    names = [r.get("name") if isinstance(r, dict) else None for r in rows]
     if len(names) != len(set(names)):
         problems.append("duplicate model row")
     if set(names) != set(MODEL_ROLE):
         problems.append("model rows must be exactly the five model names")
     for row in rows:
+        if not isinstance(row, dict):
+            # Non-dict rows are reported by files_row_problems; never crash here.
+            continue
         name = row.get("name")
         if name not in MODEL_ROLE:
             problems.append(f"unexpected model row {name}")
@@ -116,10 +119,13 @@ def _norm_files(entries):
 
 
 def files_row_problems(entries):
-    """Non-fatal shape problems for a files[] list (duplicate name, B5c)."""
+    """Non-fatal shape problems for a files[] list (non-dict row, duplicate name)."""
     problems = []
     seen = set()
     for e in entries:
+        if not isinstance(e, dict):
+            problems.append(f"files row must be an object: {e!r}")
+            continue
         name = e.get("name")
         if name in seen:
             problems.append(f"duplicate files row: {name}")
@@ -163,7 +169,13 @@ def canonical_inventory(lock):
         name = entry["name"]
         role = entry.get("role")  # REQUIRED; no MODEL_ROLE fallback (B5a).
         if role in ("source_spm", "target_spm"):
-            src = source_by_name.get(entry.get("from_source", name))
+            from_source = entry.get("from_source", name)
+            # C4/C10: an spm row's from_source must be its own fixed filename
+            # (source.spm row -> "source.spm", target.spm row -> "target.spm").
+            if from_source != name:
+                raise ValueError(
+                    f"from_source {from_source!r} != fixed filename {name!r}")
+            src = source_by_name.get(from_source)
             if src is None:
                 raise ValueError(f"missing source_files entry for {name}")
             if src.get("lfs"):
@@ -204,10 +216,15 @@ def pack_json_problems(pack, lock):
         if key in lock and data.get(key) != lock[key]:
             problems.append(f"pack.json {key} {data.get(key)!r} != lock {lock[key]!r}")
     pack_files = data.get("files", [])
-    # Duplicate rows are rejected, never silently merged (B5c).
+    # Duplicate / non-dict rows are rejected, never silently merged (B5c).
     problems.extend(files_row_problems(pack_files))
-    # Exactly five unique names with the fixed role mapping (B5b).
-    problems.extend(model_inventory_problems(pack_files))
+    # Exactly five unique names with the fixed role mapping (B5b). If the model
+    # rows are malformed, stop here: the metadata comparison below indexes rows
+    # by name and would crash or pile on misleading extra problems.
+    model_problems = model_inventory_problems(pack_files)
+    if model_problems:
+        problems.extend(model_problems)
+        return problems
     # Canonical role inventory: compare name -> (role, bytes, kind, digest).
     lock_rows = {r["name"]: (r["role"], r["bytes"], r["digest_kind"], r["digest"])
                  for r in canonical_inventory(lock)}
@@ -267,6 +284,20 @@ def load_lock():
     state = lock_state(data)
     if image is not None and not IMAGE_RE.search(image):
         fail("converter.image must be pinned as name@sha256:<64hex>")
+    # A non-empty source_files list must be EXACTLY the nine first-party inputs:
+    # an omitted required name OR an extra/unknown name fails load_lock. This
+    # guards both the reference and pinned paths (both call load_lock); an empty
+    # list is allowed here because a BOOTSTRAP lock may not pin sources yet.
+    source_files = data.get("source_files", [])
+    if source_files:
+        names = [e.get("name") for e in source_files]
+        if len(names) != len(set(names)):
+            fail("lock source_files lists a name more than once")
+        if set(names) != set(SOURCE_INPUTS):
+            missing = sorted(set(SOURCE_INPUTS) - set(names))
+            extra = sorted(set(names) - set(SOURCE_INPUTS))
+            fail("lock source_files must be exactly the nine inputs "
+                 f"(missing={missing}, extra={extra})")
     if state == "pinned":
         if not image:
             fail("pinned lock must record converter.image")
@@ -867,6 +898,26 @@ def _recover_leftover_backup(pack, staging):
         os.replace(backup, pack)
 
 
+def _leftover_temp_packs(staging):
+    """Sibling temp pack dirs left by a crash between temp-write and swap."""
+    return sorted(p for p in staging.glob(f".{PACK_NAME}.tmp-*"))
+
+
+def _recover_leftover_temp(pack, staging):
+    """Reclaim an abandoned temp pack left by a crash before the swap.
+
+    A crash after the temp pack is written but before _swap_into_place leaves a
+    `.tmp-<pid>` sibling. That leftover can push free space under the build
+    threshold and block every retry, so it is reclaimed at startup BEFORE the
+    free-space check (mirroring _recover_leftover_backup). Only a temp pack we
+    own is removed; a symlinked component is refused, never followed.
+    """
+    for tmp in _leftover_temp_packs(staging):
+        if tmp.is_symlink():
+            fail(f"refuse symlinked temp pack: {tmp}")
+        _remove_path(tmp)
+
+
 def _swap_into_place(pack, tmp_pack, staging):
     """Move tmp_pack into pack, preserving the previous pack on failure.
 
@@ -910,6 +961,9 @@ def build(args):
         verify_pack(pack, lock)
         return
     staging = refuse_unsafe_staging(staging)
+    # NOTE: this is a single-operator tool. Concurrent builds that share one
+    # --staging directory are UNSUPPORTED (no lockfile): the temp/backup/swap
+    # sibling scheme assumes one build at a time. Run builds serially.
     pack = staging / PACK_NAME
     refuse_unsafe_outputs(pack, lock)
     if args.dry_run:
@@ -941,6 +995,10 @@ def build(args):
     # disk, which can push free space under the threshold and otherwise fail every
     # retry on low space before the prior pack is ever restored (permanent stranding).
     _recover_leftover_backup(pack, staging)
+    # Reclaim an abandoned temp pack (`.tmp-<pid>`) from a crash between the
+    # temp-write and the swap BEFORE the free-space check: a leftover temp pack
+    # can push free space below the threshold and block every retry.
+    _recover_leftover_temp(pack, staging)
 
     free = shutil.disk_usage(staging if staging.exists() else Path.home()).free
     # Headroom: source inputs + ~1 GB build wheels + output + 5 GB slack.
@@ -989,6 +1047,20 @@ def _finalize_pack(pack, lock):
             lines.append(f"{sha256_file(path)}  {rel}")
     safe_publish_text(pack / "SHA256SUMS", "\n".join(lines) + "\n")
     verify_pack(pack, lock)
+
+
+def _safe_walk_files(root):
+    """Yield regular files under root WITHOUT descending directory symlinks.
+
+    A symlinked directory is refused (fail closed), never traversed, so an
+    unlisted Python target dir reached through a symlink cannot be scanned.
+    """
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in list(dirnames):
+            if (Path(dirpath) / name).is_symlink():
+                fail(f"refuse symlinked directory: {Path(dirpath) / name}")
+        for name in filenames:
+            yield Path(dirpath) / name
 
 
 def verify_pack(pack, lock):
@@ -1064,7 +1136,7 @@ def verify_pack(pack, lock):
             print(f"MISMATCH {rel}")
             problems += 1
 
-    for path in sorted(pack.rglob("*")):
+    for path in sorted(_safe_walk_files(pack)):
         if not path.is_file():
             continue
         rel = path.relative_to(pack).as_posix()
@@ -1078,7 +1150,7 @@ def verify_pack(pack, lock):
             print(f"UNLISTED ALLOWED PATH {rel}")
             problems += 1
 
-    for path in sorted(pack.rglob("*")):
+    for path in sorted(_safe_walk_files(pack)):
         if not path.is_file():
             continue
         rel = path.relative_to(pack).as_posix()

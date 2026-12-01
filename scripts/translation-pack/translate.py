@@ -138,12 +138,15 @@ def model_inventory_problems(rows):
     """Validate the canonical role inventory shape (B5b): five unique names,
     required role, fixed filename->role map. Mirrors the builder."""
     problems = []
-    names = [r.get("name") for r in rows]
+    names = [r.get("name") if isinstance(r, dict) else None for r in rows]
     if len(names) != len(set(names)):
         problems.append("duplicate model row")
     if set(names) != set(MODEL_ROLE):
         problems.append("model rows must be exactly the five model names")
     for row in rows:
+        if not isinstance(row, dict):
+            # Non-dict rows are reported by files_row_problems; never crash here.
+            continue
         name = row.get("name")
         if name not in MODEL_ROLE:
             problems.append(f"unexpected model row {name}")
@@ -156,15 +159,32 @@ def model_inventory_problems(rows):
 
 
 def files_row_problems(entries):
-    """Non-fatal shape problems for a files[] list (duplicate name, B5c)."""
+    """Non-fatal shape problems for a files[] list (non-dict row, duplicate name)."""
     problems = []
     seen = set()
     for e in entries:
+        if not isinstance(e, dict):
+            problems.append(f"files row must be an object: {e!r}")
+            continue
         name = e.get("name")
         if name in seen:
             problems.append(f"duplicate files row: {name}")
         seen.add(name)
     return problems
+
+
+def _safe_walk_files(root):
+    """Yield regular files under root WITHOUT descending directory symlinks.
+
+    A symlinked directory is refused (fail closed), never traversed, so an
+    unlisted Python target dir reached through a symlink cannot be scanned.
+    """
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in list(dirnames):
+            if (Path(dirpath) / name).is_symlink():
+                fail(f"refuse symlinked directory: {Path(dirpath) / name}")
+        for name in filenames:
+            yield Path(dirpath) / name
 
 
 def verify_pack():
@@ -234,7 +254,7 @@ def verify_pack():
 
     # 3) Reject any file on disk that is neither locked inventory nor a fixed
     #    builder output.
-    for path in sorted(pack.rglob("*")):
+    for path in sorted(_safe_walk_files(pack)):
         if not path.is_file():
             continue
         rel = path.relative_to(pack).as_posix()
@@ -248,7 +268,7 @@ def verify_pack():
             fail(f"unlisted allowed path: {rel}")
 
     # 5) Every present allowed file except SHA256SUMS itself must carry a row.
-    for path in sorted(pack.rglob("*")):
+    for path in sorted(_safe_walk_files(pack)):
         if not path.is_file():
             continue
         rel = path.relative_to(pack).as_posix()
@@ -266,11 +286,22 @@ def target_dir():
     return arch, py
 
 
-def unzip_wheels(arch, py, dest):
+def unzip_wheels(arch, py, dest, wheels):
+    """Extract ONLY the verified-inventory wheels for arch/py (never a glob).
+
+    The pack was verified against PACK.json before this runs, so the wheel set
+    is exactly the pinned inventory. A symlinked wheel dir or wheel file is
+    refused, never followed, so an unlisted Python target dir cannot slip in.
+    """
     src = WHEELS / arch / py
-    if not src.is_dir():
+    if src.is_symlink() or not src.is_dir():
         fail(f"no wheels for {arch}/{py}: {src}")
-    for wheel in sorted(src.glob("*.whl")):
+    expected = [w["filename"] for w in wheels
+                if (arch, py) in wheel_target_dir(w)]
+    for name in sorted(expected):
+        wheel = src / name
+        if wheel.is_symlink() or not wheel.is_file():
+            fail(f"missing or symlinked wheel: {wheel}")
         with zipfile.ZipFile(wheel) as zf:
             for member in zf.namelist():
                 pure = Path(member)
@@ -409,9 +440,12 @@ def main():
             text = raw
 
     arch, py = target_dir()
+    # Re-load the already-verified PACK.json to drive extraction from the pinned
+    # inventory only (never a directory glob).
+    wheels = load_pack_json(PACK).get("wheels", [])
     with tempfile.TemporaryDirectory(prefix="translation-site-") as tmp:
         site = Path(tmp)
-        unzip_wheels(arch, py, site)
+        unzip_wheels(arch, py, site, wheels)
         sys.path.insert(0, str(site))
         outputs = translate_text(text, args.threads)
 
