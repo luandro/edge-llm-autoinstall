@@ -48,15 +48,21 @@ log() {
   ts="${EDGE_SETUP_LOG_FILE:-}"
   printf '%s\n' "$line" >&2
   if [[ -n "$ts" && -d "$(dirname -- "$ts")" ]]; then
+    # A log file is created 0600 on first write; an existing file is never
+    # widened.
+    if [[ ! -e "$ts" ]]; then
+      (umask 077; : >>"$ts") 2>/dev/null || :
+    fi
     printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$line" >>"$ts" 2>/dev/null || :
   fi
 }
 
 # fail <phase> <message...>: report, drop the FAILED marker and stop the run.
+# A --plan run writes nothing, not even the marker: it only reports and exits.
 fail() {
   local phase="$1"; shift
   log "FAIL $phase: $*"
-  if [[ -n "${EDGE_SETUP_FAILED_FILE:-}" ]]; then
+  if (( ${EDGE_SETUP_PLAN:-0} == 0 )) && [[ -n "${EDGE_SETUP_FAILED_FILE:-}" ]]; then
     printf 'phase=%s\nlog=%s\nreason=%s\n' \
       "$phase" "${EDGE_SETUP_LOG_FILE:-}" "$*" >"$EDGE_SETUP_FAILED_FILE" 2>/dev/null || :
   fi
@@ -146,16 +152,60 @@ refuse_block_device_writes() {
 }
 
 # refuse_frozen_archive <path>: the frozen v2 kit is read-only reference data.
-# A relative path is resolved against PWD so the refusal cannot be bypassed by
-# a relative spelling; an unresolvable path is checked as written.
+# realpath -m resolves a path that does not exist yet without prefixing PWD, so
+# an absolute path is matched as written; the exact archive and its children are
+# both refused.
 refuse_frozen_archive() {
   local path="$1" resolved
-  resolved="$(realpath -e -- "$path" 2>/dev/null || printf '%s/%s' "$PWD" "$path")"
+  resolved="$(realpath -m -- "$path" 2>/dev/null || printf '%s' "$path")"
   case "$resolved" in
-    /home/luandro/edge-workshop-kit-archive/*)
+    /home/luandro/edge-workshop-kit-archive|/home/luandro/edge-workshop-kit-archive/*)
       fail "${EDGE_SETUP_PHASE:-preflight}" \
         "refusing to run from the frozen kit archive: $resolved" ;;
   esac
+}
+
+# path_inside_frozen_archive <path>: true when a path is the frozen archive or a
+# child of it. Used for the --token-file guard (no secrets on the kit/archive).
+path_inside_frozen_archive() {
+  local resolved
+  resolved="$(realpath -m -- "$1" 2>/dev/null || printf '%s' "$1")"
+  case "$resolved" in
+    /home/luandro/edge-workshop-kit-archive|/home/luandro/edge-workshop-kit-archive/*)
+      return 0 ;;
+  esac
+  return 1
+}
+
+# path_is_within <path> <dir>: true when <path> is <dir> or a child of it.
+path_is_within() {
+  local path="$1" dir="$2" rp rd
+  rp="$(realpath -m -- "$path" 2>/dev/null || printf '%s' "$path")"
+  rd="$(realpath -m -- "$dir" 2>/dev/null || printf '%s' "$dir")"
+  [[ "$rp" == "$rd" || "$rp" == "$rd"/* ]]
+}
+
+# on_err: ERR trap body. A phase that dies on an unexpected command failure
+# writes the FAILED marker (phase, log path, failing line) so a rerun and the
+# operator both see where it stopped. Never fires in --plan mode: a plan run
+# must leave no state, no log and no FAILED file.
+on_err() {
+  local rc="$1" line="$2" cmd="$3"
+  (( ${EDGE_SETUP_PLAN:-0} == 1 )) && return 0
+  local phase="${EDGE_SETUP_PHASE:-preflight}"
+  log "ERROR $phase: command failed (rc=$rc) at line $line: $cmd"
+  if [[ -n "${EDGE_SETUP_FAILED_FILE:-}" ]]; then
+    printf 'phase=%s\nlog=%s\nreason=rc=%s line=%s cmd=%s\n' \
+      "$phase" "${EDGE_SETUP_LOG_FILE:-}" "$rc" "$line" "$cmd" \
+      >"$EDGE_SETUP_FAILED_FILE" 2>/dev/null || :
+  fi
+  return "$rc"
+}
+
+# install_err_trap: arm on_err for the current shell (and, with set -E, for the
+# functions and subshells it calls).
+install_err_trap() {
+  trap 'on_err "$?" "$LINENO" "$BASH_COMMAND"' ERR
 }
 
 # profile_ram_min_gb <profiles.json> <profile id>: RAM minimum from P1 data.

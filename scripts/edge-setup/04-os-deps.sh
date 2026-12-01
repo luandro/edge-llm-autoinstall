@@ -7,9 +7,10 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/lib.sh"
 PHASE="04-os-deps"
 export EDGE_SETUP_PHASE="$PHASE"
+install_err_trap
 
 hash="$(phase_input_hash "$PHASE")"
-if state_is_done "$PHASE" "$hash"; then
+if (( ${EDGE_SETUP_PLAN:-0} == 0 )) && state_is_done "$PHASE" "$hash"; then
   log "SKIP $PHASE (state matches)"
   exit 0
 fi

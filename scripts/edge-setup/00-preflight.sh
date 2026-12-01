@@ -6,21 +6,24 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/lib.sh"
 PHASE="00-preflight"
 export EDGE_SETUP_PHASE="$PHASE"
+install_err_trap
 : "${EDGE_SETUP_KIT_ROOT:=${EDGE_SETUP_REPO_ROOT:-$(cd "$HERE/../.." && pwd)}}"
 
 hash="$(phase_input_hash "$PHASE" "$(profiles_json)" "$EDGE_SETUP_KIT_ROOT/SHA256SUMS")"
-if state_is_done "$PHASE" "$hash"; then
+# --plan always recomputes; only a real run may SKIP on matching state.
+if (( ${EDGE_SETUP_PLAN:-0} == 0 )) && state_is_done "$PHASE" "$hash"; then
   log "SKIP $PHASE (state matches)"
   exit 0
 fi
 
-arch="$(uname -m)"
+arch="$(uname -m 2>/dev/null || printf unknown)"
 case "$arch" in
   aarch64|x86_64) log "arch ok: $arch" ;;
   *) fail "$PHASE" "unsupported architecture $arch" ;;
 esac
 
-glibc="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')"
+# `|| true` keeps pipefail from aborting the run when getconf is unavailable.
+glibc="$( { getconf GNU_LIBC_VERSION 2>/dev/null || true; } | awk '{print $2}')"
 if [[ "$glibc" =~ ^[0-9]+\.[0-9]+$ ]] \
    && [[ "$(printf '%s\n' 2.36 "$glibc" | sort -V | head -1)" == 2.36 ]]; then
   log "glibc ok: $glibc"
@@ -35,7 +38,11 @@ fi
 if [[ -d /run/systemd/system ]] || command -v systemctl >/dev/null 2>&1; then
   log "systemd present"
 else
-  fail "$PHASE" "systemd not present"
+  if (( ${EDGE_SETUP_PLAN:-0} == 1 )); then
+    log "PLAN systemd not present (would fail closed on a real run)"
+  else
+    fail "$PHASE" "systemd not present"
+  fi
 fi
 
 os_id=""; os_ver=""

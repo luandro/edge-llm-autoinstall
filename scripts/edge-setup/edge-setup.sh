@@ -10,9 +10,10 @@
 set -Eeuo pipefail
 
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd -- "$HERE/../.." && pwd)"
+REPO_ROOT="$(cd -- "$HERE/../.." && pwd -P)"
 # shellcheck source=lib.sh
 source "$HERE/lib.sh"
+install_err_trap
 
 PLAN=0
 PROFILE=auto
@@ -64,7 +65,29 @@ if (( PLAN == 0 )); then
 fi
 
 require_root
+
+# The kit root must not be inside the frozen archive/repo (no writes there).
 refuse_frozen_archive "$REPO_ROOT"
+if [[ -n "${EDGE_SETUP_KIT_ROOT:-}" ]]; then
+  refuse_frozen_archive "$EDGE_SETUP_KIT_ROOT"
+fi
+
+# §2.7: no secrets on the kit or the frozen archive. A --token-file inside the
+# repo, the kit root or the frozen archive is rejected.
+if [[ -n "$TOKEN_FILE" ]]; then
+  if path_is_within "$TOKEN_FILE" "$REPO_ROOT"; then
+    printf 'edge-setup: --token-file inside the repo is forbidden: %s\n' "$TOKEN_FILE" >&2
+    exit 2
+  fi
+  if [[ -n "${EDGE_SETUP_KIT_ROOT:-}" ]] && path_is_within "$TOKEN_FILE" "$EDGE_SETUP_KIT_ROOT"; then
+    printf 'edge-setup: --token-file inside the kit is forbidden: %s\n' "$TOKEN_FILE" >&2
+    exit 2
+  fi
+  if path_inside_frozen_archive "$TOKEN_FILE"; then
+    printf 'edge-setup: --token-file inside the frozen archive is forbidden: %s\n' "$TOKEN_FILE" >&2
+    exit 2
+  fi
+fi
 
 PHASES=(
   00-preflight.sh
@@ -85,20 +108,24 @@ if (( PLAN == 1 )); then
     log "--- plan ${EDGE_SETUP_PHASE}"
     bash "$HERE/$phase"
   done
-  # The model/deps byte totals come from the P1 manifest tool.
-  plan_profile="$(cat "${EDGE_SETUP_STATE_DIR}/01-detect.done" 2>/dev/null \
-    | awk -F= '$1=="EDGE_PROFILE" {print $2; exit}' || true)"
+  # Resolve the profile from CURRENT detection, never from a stale .done file:
+  # --plan must reflect the machine it runs on, and must fail closed when the
+  # profile cannot be resolved.
+  plan_profile=""
+  if plan_block="$(EDGE_SETUP_PLAN=1 bash "$HERE/01-detect.sh" 2>/dev/null)"; then
+    plan_profile="$(awk -F= '$1=="EDGE_PROFILE" {print $2; exit}' <<<"$plan_block")"
+  fi
   if [[ -z "$plan_profile" ]]; then
-    plan_profile="$(EDGE_SETUP_PLAN=1 bash "$HERE/01-detect.sh" 2>/dev/null \
-      | awk -F= '$1=="EDGE_PROFILE" {print $2; exit}' || true)"
+    printf 'edge-setup: --plan could not resolve a device profile (fail closed)\n' >&2
+    exit 1
   fi
-  if [[ -n "$plan_profile" ]] \
-     && python3 "$REPO_ROOT/scripts/usb_manifest.py" device-plan \
-          --device "$plan_profile" 2>/dev/null; then
-    log "PLAN byte totals above (usb_manifest.py device-plan)"
-  else
-    log "PLAN byte totals unavailable for profile '${plan_profile:-unknown}'"
+  if ! python3 "$REPO_ROOT/scripts/usb_manifest.py" device-plan \
+        --device "$plan_profile"; then
+    printf 'edge-setup: --plan device-plan failed for profile %s (fail closed)\n' \
+      "$plan_profile" >&2
+    exit 1
   fi
+  log "PLAN byte totals above (usb_manifest.py device-plan)"
   log "PLAN complete; no changes made"
   exit 0
 fi

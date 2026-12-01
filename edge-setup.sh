@@ -7,10 +7,11 @@
 # a no-op, and this wrapper itself writes nothing.
 set -Eeuo pipefail
 
-ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# pwd -P resolves symlinks, so a symlinked checkout is judged by its real path.
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 
 case "$ROOT" in
-  /home/luandro/edge-workshop-kit-archive/*)
+  /home/luandro/edge-workshop-kit-archive|/home/luandro/edge-workshop-kit-archive/*)
     printf 'edge-setup: refusing to run from the frozen kit archive: %s\n' "$ROOT" >&2
     exit 1 ;;
 esac

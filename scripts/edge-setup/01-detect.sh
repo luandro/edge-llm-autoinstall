@@ -8,9 +8,14 @@ source "$HERE/lib.sh"
 source "$HERE/detect.sh"
 PHASE="01-detect"
 export EDGE_SETUP_PHASE="$PHASE"
+install_err_trap
 
-hash="$(phase_input_hash "$PHASE" "$(profiles_json)")"
-if state_is_done "$PHASE" "$hash"; then
+# The requested profile is part of the input hash, so a --profile change
+# invalidates this phase (and, through 01-detect.done, the swap phase).
+hash="$(phase_input_hash "$PHASE" "$(profiles_json)" "profile_request=${EDGE_SETUP_PROFILE_REQUEST:-auto}")"
+
+# --plan always recomputes: it must print the plan even when .done exists.
+if (( ${EDGE_SETUP_PLAN:-0} == 0 )) && state_is_done "$PHASE" "$hash"; then
   log "SKIP $PHASE (state matches)"
   exit 0
 fi
@@ -21,6 +26,9 @@ block="$(resolve_profile "$(profiles_json)" "${EDGE_SETUP_PROFILE_REQUEST:-auto}
 
 profile="$(awk -F= '$1=="EDGE_PROFILE" {print $2}' <<<"$block")"
 ram="$(awk -F= '$1=="RAM_GB" {print $2}' <<<"$block")"
+if [[ -z "$profile" ]]; then
+  fail "$PHASE" "empty profile after detection (fail closed)"
+fi
 log "profile=$profile arch=$(awk -F= '$1=="ARCH" {print $2}' <<<"$block") ram=${ram}GiB"
 
 if (( ${EDGE_SETUP_PLAN:-0} == 1 )); then

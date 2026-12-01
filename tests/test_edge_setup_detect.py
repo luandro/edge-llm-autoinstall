@@ -1,17 +1,22 @@
-"""Offline tests for scripts/edge-setup/detect.sh (P2).
+"""Offline tests for scripts/edge-setup (P2).
 
-Each test builds a fixture sysroot and runs the detector with
-EDGE_SETUP_SYSROOT=<fixture>, exactly the seam the plan specifies. No network,
-no root, no block device: only files under a temp directory.
+Covers detect.sh (fixture sysroot honoured only with EDGE_SETUP_PLAN=1, real
+detection otherwise), the fail-closed --profile rules, phase state/idempotency,
+the ERR trap / FAILED marker, 0600 logs, the --plan write-nothing guarantee,
+and the wrapper's SHA256SUMS + frozen-archive refusal.
+
+No network, no root, no block device: only files under a temp directory.
 """
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
-DETECT = REPO / "scripts" / "edge-setup" / "detect.sh"
+ES = REPO / "scripts" / "edge-setup"
+DETECT = ES / "detect.sh"
 PROFILES = REPO / "scripts" / "usb-build" / "device-profiles.json"
 
 
@@ -28,14 +33,19 @@ def make_sysroot(root, arch, mib, model=None):
         "model name\t: Fixture CPU\n", encoding="utf-8")
 
 
-def run_detect(sysroot, *args):
-    """Source detect.sh in bash and call detect_profile/resolve_profile."""
-    env = {"EDGE_SETUP_SYSROOT": str(sysroot),
-           "PATH": "/usr/bin:/bin",
+def run_detect(sysroot, *args, plan=1):
+    """Source detect.sh in bash and call detect_profile.
+
+    The fixture sysroot is honoured only when plan=1, mirroring production.
+    """
+    env = {"PATH": "/usr/bin:/bin",
            "EDGE_SETUP_PROFILES_JSON": str(PROFILES),
-           "EDGE_SETUP_PROFILE_REQUEST": args[0] if args else "auto"}
+           "EDGE_SETUP_PROFILE_REQUEST": args[0] if args else "auto",
+           "EDGE_SETUP_PLAN": "1" if plan else "0"}
+    if sysroot is not None:
+        env["EDGE_SETUP_SYSROOT"] = str(sysroot)
     script = (
-        f'source "{DETECT.parent / "lib.sh"}"; '
+        f'set -Eeuo pipefail; source "{ES / "lib.sh"}"; '
         f'source "{DETECT}"; '
         f'detect_profile'
     )
@@ -111,6 +121,185 @@ class DetectProfileTest(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(fields(res.stdout)["EDGE_PROFILE"], "nuc-16gb")
             self.assertEqual(fields(res.stdout)["PROFILE_SOURCE"], "override")
+
+    def test_unknown_profile_override_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "nuc"
+            make_sysroot(root, "x86_64", 16384)
+            res = run_detect(root, "no-such-profile")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("unknown-profile", res.stdout + res.stderr)
+
+    def test_valid_override_on_unmatched_host_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "odd"
+            make_sysroot(root, "x86_64", 8192)  # 8 GiB matches no auto profile
+            # pi5-4gb needs only >= 4 GiB, so the override is accepted even
+            # though the auto rules did not match this host.
+            res = run_detect(root, "pi5-4gb")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(fields(res.stdout)["EDGE_PROFILE"], "pi5-4gb")
+            self.assertEqual(fields(res.stdout)["PROFILE_SOURCE"], "override")
+
+    def test_sysroot_ignored_when_not_plan(self):
+        """A real run (plan=0) must ignore the fixture and read the real /proc."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "nuc"
+            make_sysroot(root, "x86_64", 16384)
+            # A valid request lets the run succeed on any host arch.
+            res = run_detect(root, "nuc-16gb", plan=0)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            # The reported RAM must be the real host's, not the 16 GiB fixture.
+            mem = subprocess.run(
+                ["awk", "/^MemTotal:/ {print $2}", "/proc/meminfo"],
+                capture_output=True, text=True).stdout.strip()
+            host_gib = int((int(mem) / 1048576) + 0.5)
+            self.assertEqual(fields(res.stdout).get("RAM_GB"), str(host_gib))
+
+    def test_arch_none_host_fallback(self):
+        """arch=None fixture falls back to uname; no unbound-variable crash."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "noarch"
+            make_sysroot(root, None, 16384)
+            res = run_detect(root)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("ARCH=", res.stdout)
+
+    def test_non_pi5_aarch64_4gb_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "arm"
+            make_sysroot(root, "aarch64", 4096, "Some Other ARM Board")
+            res = run_detect(root)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("EDGE_PROFILE_ERROR=unknown", res.stdout)
+
+
+class PhaseStateTest(unittest.TestCase):
+    """Phase state/idempotency, ERR trap, log perms, --plan writes nothing."""
+
+    def _env(self, tmp, **extra):
+        env = {"PATH": "/usr/bin:/bin",
+               "EDGE_SETUP_STATE_DIR": str(Path(tmp) / "state"),
+               "EDGE_SETUP_LOG_DIR": str(Path(tmp) / "log"),
+               "EDGE_SETUP_FAILED_FILE": str(Path(tmp) / "FAILED"),
+               "EDGE_SETUP_KIT_REV": "testr1",
+               "EDGE_SETUP_PROFILES_JSON": str(PROFILES)}
+        env.update({k: str(v) for k, v in extra.items()})
+        return env
+
+    def test_state_is_done_skip_and_hash_invalidation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "nuc"
+            make_sysroot(root, "x86_64", 16384)
+            # plan=0 ignores the fixture, so pin a valid request for the host.
+            base = self._env(tmp, EDGE_SETUP_SYSROOT=root, EDGE_SETUP_PLAN=0,
+                             EDGE_SETUP_PROFILE_REQUEST="nuc-16gb")
+            # First real run records 01-detect.done.
+            r1 = subprocess.run(["bash", str(ES / "01-detect.sh")],
+                                env=base, capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            done = Path(tmp) / "state" / "01-detect.done"
+            self.assertTrue(done.is_file())
+            # Second run with the same request is SKIPped.
+            r2 = subprocess.run(["bash", str(ES / "01-detect.sh")],
+                                env=base, capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertIn("SKIP 01-detect", r2.stderr)
+            # Changing the profile request invalidates the hash -> re-plan.
+            changed = dict(base, EDGE_SETUP_PROFILE_REQUEST="gmktec-32gb")
+            r3 = subprocess.run(["bash", str(ES / "01-detect.sh")],
+                                env=changed, capture_output=True, text=True)
+            self.assertNotIn("SKIP 01-detect", r3.stderr)
+            # 32 GiB is below this host's RAM -> fail closed.
+            self.assertNotEqual(r3.returncode, 0)
+
+    def test_failed_marker_via_err_trap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            failed = Path(tmp) / "FAILED"
+            script = (
+                f'set -Eeuo pipefail; source "{ES / "lib.sh"}"; '
+                f'install_err_trap; false'
+            )
+            env = {"PATH": "/usr/bin:/bin",
+                   "EDGE_SETUP_PLAN": "0",
+                   "EDGE_SETUP_PHASE": "99-test",
+                   "EDGE_SETUP_LOG_DIR": str(Path(tmp) / "log"),
+                   "EDGE_SETUP_LOG_FILE": str(Path(tmp) / "log" / "x.log"),
+                   "EDGE_SETUP_FAILED_FILE": str(failed)}
+            res = subprocess.run(["bash", "-c", script],
+                                 env=env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertTrue(failed.is_file())
+            self.assertIn("phase=99-test", failed.read_text())
+
+    def test_log_file_is_0600(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            logdir = Path(tmp) / "log"
+            logdir.mkdir()
+            logf = logdir / "run.log"
+            script = (
+                f'set -Eeuo pipefail; source "{ES / "lib.sh"}"; '
+                f'log hello'
+            )
+            env = {"PATH": "/usr/bin:/bin",
+                   "EDGE_SETUP_PLAN": "0",
+                   "EDGE_SETUP_LOG_DIR": str(logdir),
+                   "EDGE_SETUP_LOG_FILE": str(logf)}
+            res = subprocess.run(["bash", "-c", script],
+                                 env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(logf.is_file())
+            self.assertEqual(oct(logf.stat().st_mode & 0o777), oct(0o600))
+
+    def test_plan_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "nuc"
+            make_sysroot(root, "x86_64", 16384)
+            env = self._env(tmp, EDGE_SETUP_SYSROOT=root, EDGE_SETUP_PLAN=1)
+            res = subprocess.run(
+                ["bash", str(REPO / "scripts" / "edge-setup" / "edge-setup.sh"),
+                 "--plan"],
+                env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            state = Path(tmp) / "state"
+            log = Path(tmp) / "log"
+            failed = Path(tmp) / "FAILED"
+            self.assertFalse(state.exists() and any(state.iterdir()))
+            self.assertFalse(log.exists() and any(log.iterdir()))
+            self.assertFalse(failed.exists())
+
+
+class WrapperGuardTest(unittest.TestCase):
+    """Repo-root wrapper: SHA256SUMS verification + frozen-archive refusal."""
+
+    def test_missing_sums_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # A checkout with no SHA256SUMS must fail closed.
+            fake = Path(tmp) / "kit"
+            (fake / "scripts" / "edge-setup").mkdir(parents=True)
+            wrapper = fake / "edge-setup.sh"
+            wrapper.write_text((REPO / "edge-setup.sh").read_text(), encoding="utf-8")
+            res = subprocess.run(["bash", str(wrapper), "--plan"],
+                                 capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("SHA256SUMS missing", res.stderr)
+
+    def test_frozen_archive_refused(self):
+        # refuse_frozen_archive must reject the exact archive and a child, and
+        # accept an unrelated path.
+        script = (
+            f'set -Eeuo pipefail; source "{ES / "lib.sh"}"; '
+            f'refuse_frozen_archive "$1"'
+        )
+        for bad in ("/home/luandro/edge-workshop-kit-archive",
+                    "/home/luandro/edge-workshop-kit-archive/x"):
+            res = subprocess.run(["bash", "-c", script, "_", bad],
+                                 capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0, bad)
+            self.assertIn("frozen kit archive", res.stderr)
+        ok = subprocess.run(["bash", "-c", script, "_", "/tmp/whatever"],
+                            capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
 
 
 if __name__ == "__main__":
