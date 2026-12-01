@@ -19,7 +19,7 @@ deny-list) and a separate writable `/out` sibling (never an ancestor of `/in`),
 runs the conversion container with `--network none --read-only --require-hashes`
 against a local wheelhouse, and verifies the canonical role inventory against the
 external lock before printing "Published". The conversion container runs as
-**root** with `--no-new-privileges --cap-drop=all` and an **exec** `/tmp` tmpfs
+**root** with `--security-opt no-new-privileges --cap-drop=all` and an **exec** `/tmp` tmpfs
 (`--tmpfs /tmp:rw,exec,nosuid,nodev`): under this host's Docker userns-remap,
 container-root maps to the real host uid that owns the bind-mounted `/out`, so an
 explicit `--user <uid>:<gid>` cannot write `/out`; and Docker mounts `/tmp` noexec

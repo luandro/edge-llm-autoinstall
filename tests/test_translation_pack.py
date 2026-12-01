@@ -460,7 +460,8 @@ class TestConvertArgv(unittest.TestCase):
         # /tmp tmpfs must be exec (Docker mounts it noexec, breaking the .so import).
         self.assertIn("/tmp:rw,exec,nosuid,nodev", line)
         # Root + hardening replaces --user (userns-remap maps root to the /out owner).
-        self.assertIn("--no-new-privileges", line)
+        self.assertIn("--security-opt", line)
+        self.assertIn("no-new-privileges", line)
         self.assertIn("--cap-drop=all", line)
         self.assertIn(f"source={self.in_dir},target=/in,readonly", line)
         self.assertIn(f"source={self.build_dir},target=/wheels,readonly", line)

@@ -599,7 +599,7 @@ def _build_convert_tmp(lock, convert_tmp, cache_source, cache_build):
 def _convert_argv(lock, in_dir, out_dir, build_dir):
     """The C2 docker argv (list form): offline, hash-checked install + convert.
 
-    Runs as root with --no-new-privileges --cap-drop=all: under this host's
+    Runs as root with --security-opt no-new-privileges --cap-drop=all: under this host's
     Docker userns-remap, container-root maps to the real host uid that owns the
     bind-mounted /out, so an explicit --user <uid>:<gid> cannot write /out. The
     one-shot container is already --network none --read-only with a pinned image,
@@ -620,7 +620,7 @@ def _convert_argv(lock, in_dir, out_dir, build_dir):
         "docker", "run", "--rm", "--pull", "never", "--network", "none",
         "--platform", "linux/amd64", "--memory", "8g",
         "--read-only", "--tmpfs", "/tmp:rw,exec,nosuid,nodev",
-        "--no-new-privileges", "--cap-drop=all",
+        "--security-opt", "no-new-privileges", "--cap-drop=all",
         "-e", "HF_HUB_OFFLINE=1", "-e", "TRANSFORMERS_OFFLINE=1", "-e", "HOME=/tmp",
         "--mount", f"type=bind,source={in_dir},target=/in,readonly",
         "--mount", f"type=bind,source={build_dir},target=/wheels,readonly",
