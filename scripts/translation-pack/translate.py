@@ -37,6 +37,14 @@ FIXED_OUTPUT_FILES = ("PACK.json", "SHA256SUMS", "run/translate.py",
 FIXED_OUTPUT_PREFIXES = ("NOTICES/",)
 WHEEL_ARCHES = ("x86_64", "aarch64")
 WHEEL_PYTHONS = ("cp311", "cp312", "cp313")
+# Fixed filename -> canonical role map. Required explicit role (mirrors builder).
+MODEL_ROLE = {
+    "model.bin": "model",
+    "config.json": "model",
+    "shared_vocabulary.json": "model",
+    "source.spm": "source_spm",
+    "target.spm": "target_spm",
+}
 # C11: hard SOURCE cap on encoded pieces per segment; SEPARATE model ceiling on
 # the FINAL token sequence (target tag + pieces + EOS). Never truncate.
 SOURCE_PIECE_CAP = 500
@@ -124,11 +132,49 @@ def wheel_filename_duplicates(wheels):
     return dups
 
 
+def model_inventory_problems(rows):
+    """Validate the canonical role inventory shape (B5b): five unique names,
+    required role, fixed filename->role map. Mirrors the builder."""
+    problems = []
+    names = [r.get("name") for r in rows]
+    if len(names) != len(set(names)):
+        problems.append("duplicate model row")
+    if set(names) != set(MODEL_ROLE):
+        problems.append("model rows must be exactly the five model names")
+    for row in rows:
+        name = row.get("name")
+        if name not in MODEL_ROLE:
+            problems.append(f"unexpected model row {name}")
+            continue
+        if not row.get("role"):
+            problems.append(f"model row {name} missing role")
+        elif row["role"] != MODEL_ROLE[name]:
+            problems.append(f"model row {name} role {row['role']!r} != {MODEL_ROLE[name]!r}")
+    return problems
+
+
+def files_row_problems(entries):
+    """Non-fatal shape problems for a files[] list (duplicate name, B5c)."""
+    problems = []
+    seen = set()
+    for e in entries:
+        name = e.get("name")
+        if name in seen:
+            problems.append(f"duplicate files row: {name}")
+        seen.add(name)
+    return problems
+
+
 def verify_pack():
     pack = PACK.resolve()
     pack_json = load_pack_json(pack)
     for fn in sorted(wheel_filename_duplicates(pack_json.get("wheels", []))):
         fail(f"pack.json lists wheel {fn} more than once")
+    # B5 parity: role required, five-name set + fixed spm mapping, no dup rows.
+    files = pack_json.get("files", [])
+    problems = files_row_problems(files) + model_inventory_problems(files)
+    if problems:
+        fail("; ".join(problems))
     allowed = locked_paths(pack_json) | set(FIXED_OUTPUT_FILES)
     sums = _pack_path(pack, "SHA256SUMS")
     if not sums.is_file():
@@ -258,17 +304,28 @@ def _encode(segment, sp):
     return pieces
 
 
+def _translate_batch(translator, sp, batch):
+    """Encode a batch -> one >>pob<< + pieces + </s> each -> translate_batch once."""
+    finals = []
+    for segment in batch:
+        pieces = _encode(segment, sp)
+        final = [TARGET_TOKEN] + pieces + ["</s>"]
+        if len(final) > MODEL_TOKEN_CEILING:
+            fail(f"final token sequence {len(final)} exceeds the {MODEL_TOKEN_CEILING} ceiling")
+        finals.append(final)
+    results = translator.translate_batch(finals, beam_size=4, max_input_length=0)
+    decoded_batch = []
+    for result in results:
+        decoded = sp.decode(result[0]["tokens"])
+        if LEADING_TAG.match(decoded.strip()):
+            fail(f"refuse output still carrying a target tag: {decoded!r}")
+        decoded_batch.append(decoded)
+    return decoded_batch
+
+
 def _translate_segment(translator, sp, segment):
-    """Encode -> prepend one >>pob<< + append one </s> -> translate -> reject tag."""
-    pieces = _encode(segment, sp)
-    final = [TARGET_TOKEN] + pieces + ["</s>"]
-    if len(final) > MODEL_TOKEN_CEILING:
-        fail(f"final token sequence {len(final)} exceeds the {MODEL_TOKEN_CEILING} ceiling")
-    result = translator.translate_batch([final])[0]
-    decoded = sp.decode(result[0]["tokens"])
-    if LEADING_TAG.match(decoded.strip()):
-        fail(f"refuse output still carrying a target tag: {decoded!r}")
-    return decoded
+    """Single-segment convenience wrapper around the batched path."""
+    return _translate_batch(translator, sp, [segment])[0]
 
 
 def _split_segments(text):
@@ -294,10 +351,10 @@ def translate_text(text, threads):
 
     segments = _split_segments(text)
     outputs = []
-    # Bounded batches of <= BATCH_MAX segments; never truncate a segment.
+    # Bounded batches of <= BATCH_MAX segments translated together; never
+    # truncate a segment (C11).
     for batch in _batches(segments):
-        for segment in batch:
-            outputs.append(_translate_segment(translator, sp, segment))
+        outputs.extend(_translate_batch(translator, sp, batch))
     return outputs
 
 

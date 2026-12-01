@@ -285,6 +285,22 @@ class TestStagingRejection(unittest.TestCase):
             build_mod.refuse_unsafe_outputs(pack, build_mod.load_lock())
         self.assertIn("symlinked output component", str(ctx.exception))
 
+    def test_symlinked_convert_tmp_refused(self):
+        pack = self._base_pack()
+        (pack.parent / ".convert-tmp").symlink_to(REPO, target_is_directory=True)
+        with self.assertRaises(SystemExit) as ctx:
+            build_mod.refuse_unsafe_outputs(pack, build_mod.load_lock())
+        self.assertIn("symlinked output component", str(ctx.exception))
+
+    def test_symlinked_convert_tmp_subdir_refused(self):
+        pack = self._base_pack()
+        convert_tmp = pack.parent / ".convert-tmp"
+        convert_tmp.mkdir()
+        (convert_tmp / "in").symlink_to(REPO, target_is_directory=True)
+        with self.assertRaises(SystemExit) as ctx:
+            build_mod.refuse_unsafe_outputs(pack, build_mod.load_lock())
+        self.assertIn("symlinked output component", str(ctx.exception))
+
     def test_symlinked_upstream_readme_and_part_refused(self):
         pack = self._base_pack()
         (pack / "NOTICES" / "UPSTREAM-README.md").symlink_to(REPO / "README.md")
@@ -450,8 +466,10 @@ class TestConvertArgv(unittest.TestCase):
         convert_tmp.mkdir()
         cache_source = self.root / "cache-source"; cache_source.mkdir()
         cache_build = self.root / "cache-build"; cache_build.mkdir()
-        lock = {"source_files": [{"name": n} for n in build_mod.SOURCE_INPUTS], "converter": {"build_wheels": []}}
-        # Seed the cache with the nine inputs (no digest checks: lfs/git absent).
+        lock = {"source_files": [{"name": n, "bytes": 1, "lfs": True, "sha256": sha256_bytes(b"x")}
+                                 for n in build_mod.SOURCE_INPUTS],
+                "converter": {"build_wheels": []}}
+        # Seed the cache with the nine verified inputs.
         for n in build_mod.SOURCE_INPUTS:
             (cache_source / n).write_bytes(b"x")
         in_dir, out_dir, build_dir = build_mod._build_convert_tmp(lock, convert_tmp, cache_source, cache_build)
@@ -466,8 +484,11 @@ class TestConvertInputIsolation(unittest.TestCase):
         self.cache_source = self.root / "cache-source"; self.cache_source.mkdir()
         self.cache_build = self.root / "cache-build"; self.cache_build.mkdir()
         self.convert_tmp = self.root / "ct"
-        self.lock = {"source_files": [{"name": n} for n in build_mod.SOURCE_INPUTS],
-                     "converter": {"build_wheels": []}}
+        self.lock = {"source_files": [
+            {"name": n, "bytes": len(b"input-" + n.encode()), "lfs": True,
+             "sha256": sha256_bytes(b"input-" + n.encode())}
+            for n in build_mod.SOURCE_INPUTS],
+            "converter": {"build_wheels": []}}
         for n in build_mod.SOURCE_INPUTS:
             (self.cache_source / n).write_bytes(b"input-" + n.encode())
 
@@ -481,6 +502,24 @@ class TestConvertInputIsolation(unittest.TestCase):
         self.assertEqual(staged, set(build_mod.SOURCE_INPUTS))
         self.assertNotIn("pytorch_model.bin", staged)
         self.assertNotIn("extra.bin", staged)
+
+    def test_entry_without_digest_fails(self):
+        # An input entry lacking lfs/git_blob_sha1 must fail, not be skipped.
+        name = build_mod.SOURCE_INPUTS[0]
+        data = b"input-" + name.encode()
+        self.lock["source_files"][0] = {"name": name, "bytes": len(data)}
+        with self.assertRaises(SystemExit) as ctx:
+            build_mod._build_convert_tmp(
+                self.lock, self.convert_tmp, self.cache_source, self.cache_build)
+        self.assertIn("no pinned digest", str(ctx.exception))
+
+    def test_leftover_convert_tmp_recovers(self):
+        # A stale convert-tmp from a failed run is cleaned, not a dead end.
+        (self.convert_tmp / "in").mkdir(parents=True)
+        (self.convert_tmp / "in" / "stale.bin").write_bytes(b"stale")
+        in_dir, out_dir, build_dir = build_mod._build_convert_tmp(
+            self.lock, self.convert_tmp, self.cache_source, self.cache_build)
+        self.assertEqual({p.name for p in in_dir.iterdir()}, set(build_mod.SOURCE_INPUTS))
 
     def test_no_writable_mount_aliases_in(self):
         argv = build_mod._convert_argv(
@@ -550,13 +589,12 @@ class TestReferenceConvert(unittest.TestCase):
         self.lock = {
             "repo": "Helsinki-NLP/opus-mt-tc-big-en-pt", "revision": "a" * 40,
             "converter": {"image": "x@sha256:" + "a" * 64, "build_wheels": []},
-            "source_files": [{"name": n} for n in build_mod.SOURCE_INPUTS],
-            "files": [
-                {"name": "model.bin", "role": "model", "bytes": None, "digest": None},
-                {"name": "config.json", "role": "model", "bytes": None, "digest": None},
-                {"name": "shared_vocabulary.json", "role": "model", "bytes": None, "digest": None},
-                {"name": "source.spm", "role": "source_spm", "from_source": "source.spm"},
-                {"name": "target.spm", "role": "target_spm", "from_source": "target.spm"}],
+            "source_files": [{"name": n, "bytes": 1, "lfs": True, "sha256": "b" * 64}
+                             for n in build_mod.SOURCE_INPUTS],
+            "files": [{"name": n, "role": "model", "bytes": None, "digest": None}
+                      for n in ("model.bin", "config.json", "shared_vocabulary.json")]
+                     + [{"name": "source.spm", "role": "source_spm", "from_source": "source.spm"},
+                        {"name": "target.spm", "role": "target_spm", "from_source": "target.spm"}],
             "wheels": [],
             "comparator": {"repo": "gow-solucoes/opus-mt-en-pt-ct2",
                            "model_bin": {"sha256": "5c2b" + "0" * 60}}}
@@ -571,6 +609,9 @@ class TestReferenceConvert(unittest.TestCase):
         (ct2 / "target.spm").write_bytes(b"tgt")
 
         def fake_stage(lock, cache_source):
+            pass
+
+        def fake_build_wheels(lock, cache_build):
             pass
 
         def fake_req(lock, cache_build):
@@ -588,6 +629,7 @@ class TestReferenceConvert(unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             with unittest.mock.patch.object(build_mod, "_stage_source_inputs", fake_stage), \
+                    unittest.mock.patch.object(build_mod, "_stage_build_wheels", fake_build_wheels), \
                     unittest.mock.patch.object(build_mod, "_write_requirements", fake_req), \
                     unittest.mock.patch.object(build_mod, "_build_convert_tmp", fake_tmp), \
                     unittest.mock.patch.object(build_mod, "_run_convert", fake_run), \
@@ -1096,7 +1138,7 @@ class FakeTranslator:
     def __init__(self, tokens=None):
         self._tokens = tokens or ["reunião", "sexta", "nove"]
 
-    def translate_batch(self, batch):
+    def translate_batch(self, batch, beam_size=None, max_input_length=None):
         return [[{"tokens": list(self._tokens)}] for _ in batch]
 
 
@@ -1117,9 +1159,11 @@ class TestTargetToken(unittest.TestCase):
             json.dumps({"vocab": ["</s>", "hello"]}), encoding="utf-8")
         saved = translate_mod.PACK
         translate_mod.PACK = root
-        self.addCleanup(lambda: setattr(translate_mod, "PACK", saved))
-        with self.assertRaises(SystemExit) as ctx:
-            translate_mod._assert_vocab_has_target()
+        try:
+            with self.assertRaises(SystemExit) as ctx:
+                translate_mod._assert_vocab_has_target()
+        finally:
+            translate_mod.PACK = saved
         self.assertIn(">>pob<<", str(ctx.exception))
 
     def test_output_tag_rejected(self):
@@ -1349,6 +1393,450 @@ class TestManifestCandidates(unittest.TestCase):
     def test_v2_rows_and_totals_unchanged(self):
         rows = usb_manifest.load_v2_rows(MANIFEST)
         self.assertEqual(len(rows), 8)
+
+
+class TestRequirementsPlacement(unittest.TestCase):
+    """B1: requirements.txt must land in the dir mounted at /wheels."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.cache_source = self.root / "cache-source"; self.cache_source.mkdir()
+        self.cache_build = self.root / "cache-build"; self.cache_build.mkdir()
+        self.convert_tmp = self.root / "ct"
+        self.wheel_bytes = b"fake-build-wheel"
+        self.lock = {
+            "source_files": [
+                {"name": n, "bytes": 1, "lfs": True, "sha256": sha256_bytes(b"x")}
+                for n in build_mod.SOURCE_INPUTS],
+            "converter": {"image": "python:3.12-slim@sha256:" + "a" * 64, "build_wheels": [{
+                "filename": "ctranslate2-4.0.0-cp312.whl",
+                "url": "https://example.invalid/ctranslate2-4.0.0-cp312.whl",
+                "bytes": len(self.wheel_bytes), "sha256": sha256_bytes(self.wheel_bytes)}]},
+        }
+        for n in build_mod.SOURCE_INPUTS:
+            (self.cache_source / n).write_bytes(b"x")
+        (self.cache_build / "ctranslate2-4.0.0-cp312.whl").write_bytes(self.wheel_bytes)
+
+    def test_requirements_in_mounted_build_wheels(self):
+        in_dir, out_dir, build_dir = build_mod._build_convert_tmp(
+            self.lock, self.convert_tmp, self.cache_source, self.cache_build)
+        build_mod._write_requirements(self.lock, build_dir)
+        req = build_dir / "requirements.txt"
+        self.assertTrue(req.is_file())
+        # The mounted build-wheels dir carries both the wheel and requirements.
+        self.assertEqual({p.name for p in build_dir.iterdir()},
+                         {"ctranslate2-4.0.0-cp312.whl", "requirements.txt"})
+        text = req.read_text(encoding="utf-8")
+        self.assertIn("file:///wheels/ctranslate2-4.0.0-cp312.whl", text)
+        self.assertIn("--hash=sha256:" + sha256_bytes(self.wheel_bytes), text)
+        # The argv references the requirements file inside /wheels.
+        argv = build_mod._convert_argv(
+            self.lock, in_dir, out_dir, build_dir)
+        self.assertIn("-r /wheels/requirements.txt", " ".join(argv))
+
+
+class TestRuntimeAndBuildWheels(unittest.TestCase):
+    """B2: runtime wheels published per target; build wheels fetched+verified."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.pack = self.root / "staging" / build_mod.PACK_NAME
+        self.wheel_bytes = b"runtime-wheel-bytes"
+        self.build_bytes = b"build-wheel-bytes"
+        self.lock = {
+            "files": [],
+            "wheels": [{
+                "package": "ctranslate2", "version": "4.0.0",
+                "filename": "ctranslate2-4.0.0-cp311.whl", "arch": "x86_64", "python": "cp311",
+                "url": "https://example.invalid/ctranslate2-4.0.0-cp311.whl",
+                "bytes": len(self.wheel_bytes), "sha256": sha256_bytes(self.wheel_bytes)}],
+            "converter": {"image": "python:3.12-slim@sha256:" + "a" * 64, "build_wheels": [{
+                "filename": "torch-2.0.0+cpu-cp312.whl",
+                "url": "https://example.invalid/torch-2.0.0+cpu-cp312.whl",
+                "bytes": len(self.build_bytes), "sha256": sha256_bytes(self.build_bytes)}]},
+        }
+
+    def test_runtime_wheel_published_and_verifies(self):
+        calls = []
+
+        def fake_fetch(url, dest, exp_bytes, exp_hash, kind):
+            calls.append((url, Path(dest)))
+            Path(dest).parent.mkdir(parents=True, exist_ok=True)
+            Path(dest).write_bytes(self.wheel_bytes)
+            return exp_hash
+
+        with unittest.mock.patch.object(build_mod, "fetch_file", fake_fetch):
+            build_mod._publish_runtime_wheels(self.lock, self.pack)
+        target = self.pack / "wheels" / "x86_64" / "cp311" / "ctranslate2-4.0.0-cp311.whl"
+        self.assertTrue(target.is_file())
+        self.assertEqual(target.read_bytes(), self.wheel_bytes)
+        self.assertEqual(len(calls), 1)
+        # The published path is a canonical locked path and verifies.
+        self.assertIn("wheels/x86_64/cp311/ctranslate2-4.0.0-cp311.whl",
+                      build_mod.locked_paths(self.lock))
+
+    def test_empty_runtime_wheel_set_ok(self):
+        # A pinned build with wheels:[] must succeed with an empty set.
+        build_mod._publish_runtime_wheels({"wheels": []}, self.pack)
+        self.assertFalse((self.pack / "wheels").exists())
+
+    def test_build_wheels_fetched_and_verified(self):
+        calls = []
+
+        def fake_fetch(url, dest, exp_bytes, exp_hash, kind):
+            calls.append((url, Path(dest), exp_bytes, exp_hash, kind))
+            Path(dest).parent.mkdir(parents=True, exist_ok=True)
+            Path(dest).write_bytes(self.build_bytes)
+            return exp_hash
+
+        cache_build = self.root / "cache-build"
+        with unittest.mock.patch.object(build_mod, "fetch_file", fake_fetch):
+            build_mod._stage_build_wheels(self.lock, cache_build)
+        dest = cache_build / "torch-2.0.0+cpu-cp312.whl"
+        self.assertTrue(dest.is_file())
+        self.assertEqual(dest.read_bytes(), self.build_bytes)
+        self.assertEqual(calls[0][2], len(self.build_bytes))
+        self.assertEqual(calls[0][3], sha256_bytes(self.build_bytes))
+        self.assertEqual(calls[0][4], "sha256")
+
+
+class TestReferencePreconditions(unittest.TestCase):
+    """Should-fix: --reference-convert fails fast before any download/docker."""
+
+    def _lock(self):
+        return {
+            "converter": {"image": "python:3.12-slim@sha256:" + "a" * 64},
+            "source_files": [
+                {"name": n, "bytes": 1, "lfs": True, "sha256": "b" * 64}
+                for n in build_mod.SOURCE_INPUTS],
+            "files": [{"name": n, "role": "model", "bytes": None, "digest": None}
+                      for n in build_mod.GENERATED_OUTPUTS]
+                     + [{"name": "source.spm", "role": "source_spm", "from_source": "source.spm"},
+                        {"name": "target.spm", "role": "target_spm", "from_source": "target.spm"}],
+        }
+
+    def test_all_pins_present_ok(self):
+        build_mod._check_reference_preconditions(self._lock())  # no raise
+
+    def test_unpinned_image_fails(self):
+        lock = self._lock(); lock["converter"]["image"] = "python:3.12-slim"
+        with self.assertRaises(SystemExit) as ctx:
+            build_mod._check_reference_preconditions(lock)
+        self.assertIn("converter.image", str(ctx.exception))
+
+    def test_missing_source_pin_fails(self):
+        lock = self._lock()
+        lock["source_files"] = [e for e in lock["source_files"] if e["name"] != "vocab.json"]
+        with self.assertRaises(SystemExit) as ctx:
+            build_mod._check_reference_preconditions(lock)
+        self.assertIn("vocab.json", str(ctx.exception))
+
+    def test_reference_convert_fails_before_stage(self):
+        # No download/docker: the precondition check raises before _stage_source_inputs.
+        lock = self._lock(); lock["converter"]["image"] = None
+        with unittest.mock.patch.object(build_mod, "_stage_source_inputs",
+                                         side_effect=AssertionError("staged too early")):
+            with self.assertRaises(SystemExit):
+                build_mod.reference_convert(None, lock, Path("/x"), Path("/y"))
+
+
+class TestConvertOutputsDrive(unittest.TestCase):
+    """Test gaps: model.bin != lock, and nonzero convert exit moves nothing."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.staging = self.root / "staging"; self.staging.mkdir()
+        self.pack = self.staging / build_mod.PACK_NAME
+        self.cache_source = self.root / "cache-source"; self.cache_source.mkdir()
+        self.model_bytes = b"converted-model"
+        self.lock = {
+            "files": [
+                {"name": "model.bin", "role": "model", "bytes": len(self.model_bytes),
+                 "digest_kind": "sha256", "digest": sha256_bytes(self.model_bytes)},
+                {"name": "config.json", "role": "model", "bytes": 3,
+                 "digest_kind": "sha256", "digest": sha256_bytes(b"cfg")},
+                {"name": "shared_vocabulary.json", "role": "model", "bytes": 4,
+                 "digest_kind": "sha256", "digest": sha256_bytes(b"voca")},
+                {"name": "source.spm", "role": "source_spm", "from_source": "source.spm"},
+                {"name": "target.spm", "role": "target_spm", "from_source": "target.spm"},
+            ],
+            "source_files": [
+                {"name": n, "bytes": 1, "lfs": True, "sha256": sha256_bytes(b"x")}
+                for n in build_mod.SOURCE_INPUTS],
+            "wheels": [],
+            "converter": {"image": "x@sha256:" + "a" * 64, "build_wheels": []},
+        }
+        for n in build_mod.SOURCE_INPUTS:
+            (self.cache_source / n).write_bytes(b"x")
+        self._saved = (build_mod._stage_source_inputs, build_mod._stage_build_wheels,
+                       build_mod._publish_runtime_wheels, build_mod._write_requirements,
+                       build_mod._build_convert_tmp, build_mod._run_convert,
+                       build_mod._collect_outputs)
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        (build_mod._stage_source_inputs, build_mod._stage_build_wheels,
+         build_mod._publish_runtime_wheels, build_mod._write_requirements,
+         build_mod._build_convert_tmp, build_mod._run_convert,
+         build_mod._collect_outputs) = self._saved
+
+    def _drive(self, model_bytes, run_exit=0):
+        ct2 = self.root / "ct2"; ct2.mkdir(exist_ok=True)
+        (ct2 / "model.bin").write_bytes(model_bytes)
+        (ct2 / "config.json").write_bytes(b"cfg")
+        (ct2 / "shared_vocabulary.json").write_bytes(b"voca")
+        (ct2 / "source.spm").write_bytes(b"x")
+        (ct2 / "target.spm").write_bytes(b"x")
+
+        def fake_tmp(lock, convert_tmp, cache_source, cache_build):
+            d = convert_tmp / "build-wheels"; d.mkdir(parents=True, exist_ok=True)
+            return convert_tmp / "in", convert_tmp / "out", d
+
+        class R:
+            returncode = run_exit
+
+        with unittest.mock.patch.object(build_mod, "_stage_source_inputs", lambda *a: None), \
+                unittest.mock.patch.object(build_mod, "_stage_build_wheels", lambda *a: None), \
+                unittest.mock.patch.object(build_mod, "_publish_runtime_wheels", lambda *a: None), \
+                unittest.mock.patch.object(build_mod, "_write_requirements", lambda *a: None), \
+                unittest.mock.patch.object(build_mod, "_build_convert_tmp", fake_tmp), \
+                unittest.mock.patch.object(build_mod.subprocess, "run", lambda *a, **k: R()), \
+                unittest.mock.patch.object(build_mod, "_collect_outputs", lambda *a: ct2):
+            build_mod.convert(None, self.lock, self.pack, self.staging)
+
+    def test_model_bin_differs_from_lock_fails(self):
+        with self.assertRaises(SystemExit) as ctx:
+            self._drive(b"tampered-model")
+        self.assertIn("does not match", str(ctx.exception))
+        self.assertFalse((self.pack / "model" / "model.bin").exists())
+
+    def test_nonzero_exit_fails_nothing_moved(self):
+        with self.assertRaises(SystemExit) as ctx:
+            self._drive(self.model_bytes, run_exit=7)
+        self.assertIn("exited 7", str(ctx.exception))
+        self.assertFalse((self.pack / "model").exists())
+        # The per-run convert tmp is cleaned up even on failure.
+        self.assertFalse((self.staging / ".convert-tmp").exists())
+
+
+class TestNonLfsSpm(unittest.TestCase):
+    """B4: a non-LFS source.spm/target.spm uses git_blob_sha1 in the inventory."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.fx = PackFixture(self.tmp.name)
+        # Make source.spm non-LFS (git blob) and rebuild lock + PACK.json.
+        data = self.fx.spm_bytes["source.spm"]
+        for e in self.fx.lock["source_files"]:
+            if e["name"] == "source.spm":
+                e["lfs"] = False
+                e["sha256"] = None
+                e["git_blob_sha1"] = git_blob_sha1_bytes(data)
+        rows = build_mod.canonical_inventory(self.fx.lock)
+        pack_json = json.loads((self.fx.pack / "PACK.json").read_text(encoding="utf-8"))
+        pack_json["files"] = rows
+        (self.fx.pack / "PACK.json").write_text(json.dumps(pack_json, indent=2) + "\n",
+                                                encoding="utf-8")
+        self.fx._write_sums()
+        self._saved = (translate_mod.PACK, translate_mod.WHEELS, translate_mod.MODEL_DIR)
+        translate_mod.PACK = self.fx.pack
+        translate_mod.WHEELS = self.fx.pack / "wheels"
+        translate_mod.MODEL_DIR = self.fx.pack / "model"
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        (translate_mod.PACK, translate_mod.WHEELS, translate_mod.MODEL_DIR) = self._saved
+
+    def test_row_uses_git_blob_sha1(self):
+        row = next(r for r in build_mod.canonical_inventory(self.fx.lock)
+                   if r["name"] == "source.spm")
+        self.assertEqual(row["digest_kind"], "git_blob_sha1")
+        self.assertEqual(row["digest"], git_blob_sha1_bytes(self.fx.spm_bytes["source.spm"]))
+
+    def test_both_verifiers_accept(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            build_mod.verify_pack(self.fx.pack, self.fx.lock)
+            translate_mod.verify_pack()
+
+
+class TestRunnerParityChecks(unittest.TestCase):
+    """B5d: the runner rejects role-missing, wrong role, duplicate row, mapping."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.fx = PackFixture(self.tmp.name)
+        self.lock = self.fx.lock
+        self._saved = (translate_mod.PACK, translate_mod.WHEELS, translate_mod.MODEL_DIR)
+        translate_mod.PACK = self.fx.pack
+        translate_mod.WHEELS = self.fx.pack / "wheels"
+        translate_mod.MODEL_DIR = self.fx.pack / "model"
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        (translate_mod.PACK, translate_mod.WHEELS, translate_mod.MODEL_DIR) = self._saved
+
+    def _rewrite(self, files):
+        pack_json = json.loads((self.fx.pack / "PACK.json").read_text(encoding="utf-8"))
+        pack_json["files"] = files
+        (self.fx.pack / "PACK.json").write_text(json.dumps(pack_json, indent=2) + "\n",
+                                                encoding="utf-8")
+        self.fx._write_sums()
+
+    def _builder_ok(self):
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                build_mod.verify_pack(self.fx.pack, self.lock)
+            return True
+        except SystemExit:
+            return False
+
+    def _runner_ok(self):
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                translate_mod.verify_pack()
+            return True
+        except SystemExit:
+            return False
+
+    def _both_reject(self):
+        self.assertFalse(self._builder_ok())
+        self.assertFalse(self._runner_ok())
+
+    def test_role_missing_both_reject(self):
+        files = json.loads((self.fx.pack / "PACK.json").read_text(encoding="utf-8"))["files"]
+        for row in files:
+            row.pop("role", None)
+        self._rewrite(files)
+        self._both_reject()
+
+    def test_role_wrong_both_reject(self):
+        files = json.loads((self.fx.pack / "PACK.json").read_text(encoding="utf-8"))["files"]
+        for row in files:
+            if row["name"] == "target.spm":
+                row["role"] = "model"
+        self._rewrite(files)
+        self._both_reject()
+
+    def test_duplicate_row_both_reject(self):
+        files = json.loads((self.fx.pack / "PACK.json").read_text(encoding="utf-8"))["files"]
+        files.append(dict(files[0]))
+        self._rewrite(files)
+        self._both_reject()
+
+    def test_mapping_mismatch_both_reject(self):
+        files = json.loads((self.fx.pack / "PACK.json").read_text(encoding="utf-8"))["files"]
+        for row in files:
+            if row["name"] == "source.spm":
+                row["role"] = "target_spm"
+        self._rewrite(files)
+        self._both_reject()
+
+
+class TestRehearsalScriptExtra(unittest.TestCase):
+    """B6 + should-fix: unknown platform exits 2; empty EN: rejected pre-docker."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.bin = self.root / "bin"; self.bin.mkdir()
+        self.docker_log = self.root / "docker.log"
+        stub = self.bin / "docker"
+        stub.write_text(
+            '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$DOCKER_LOG"\n'
+            'if [[ "$1" == run ]]; then exit "${DOCKER_EXIT:-0}"; fi\nexit 0\n',
+            encoding="utf-8")
+        stub.chmod(0o755)
+        self.script = TP / "rehearse-translation.sh"
+        self.pack = self.root / "pack"; self.pack.mkdir()
+        (self.pack / "SHA256SUMS").write_text("", encoding="utf-8")
+        self.kit = self.root / "kit"
+        self.samples = self.kit / "samples"; self.samples.mkdir(parents=True)
+        self._write_refs("EN: The meeting is on Friday at nine.\n")
+        self.caller = self.root / "caller"; self.caller.mkdir()
+
+    def _write_refs(self, text):
+        (self.samples / "REFERENCES.txt").write_text(text, encoding="utf-8")
+        (self.samples / "SHA256SUMS").write_text(
+            f"{sha256_bytes((self.samples / 'REFERENCES.txt').read_bytes())}  REFERENCES.txt\n",
+            encoding="utf-8")
+
+    def _env(self):
+        env = dict(os.environ)
+        env["PATH"] = f"{self.bin}{os.pathsep}{env.get('PATH', '')}"
+        env["DOCKER_LOG"] = str(self.docker_log)
+        return env
+
+    def _run(self, args):
+        return subprocess.run(["bash", str(self.script)] + args, cwd=str(self.caller),
+                              env=self._env(), capture_output=True, text=True)
+
+    def _docker_called(self):
+        return self.docker_log.exists() and "run " in self.docker_log.read_text(encoding="utf-8")
+
+    def test_unknown_platform_exit_2_no_docker(self):
+        for plat in ("foo", "x86_64"):
+            with self.subTest(plat=plat):
+                if self.docker_log.exists():
+                    self.docker_log.unlink()
+                res = self._run(["--pack", str(self.pack), "--kit", str(self.kit),
+                                 "--platform", plat])
+                self.assertEqual(res.returncode, 2, res.stderr)
+                self.assertFalse(self._docker_called())
+
+    def test_empty_en_line_rejected_before_docker(self):
+        self._write_refs("EN:   \n")
+        res = self._run(["--pack", str(self.pack), "--kit", str(self.kit)])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(self._docker_called())
+
+
+class TestRunnerBatchBound(unittest.TestCase):
+    """Should-fix: translate in bounded batches with beam_size=4, max_input_length=0."""
+
+    def test_translate_batch_calls_once_per_batch(self):
+        calls = []
+
+        class T:
+            def translate_batch(self, finals, beam_size=None, max_input_length=None):
+                calls.append((len(finals), beam_size, max_input_length))
+                return [[{"tokens": ["reunião"]}] for _ in finals]
+
+        sp = FakeSP(pieces=["p"])
+        out = translate_mod._translate_batch(T(), sp, ["a", "b", "c"])
+        self.assertEqual(len(out), 3)
+        self.assertEqual(calls, [(3, 4, 0)])
+
+    def test_translate_text_batches_32(self):
+        # 70 segments -> batches of 32,32,6; each batch one translate_batch call.
+        import types
+        sizes = []
+
+        class T:
+            def translate_batch(self, finals, beam_size=None, max_input_length=None):
+                sizes.append(len(finals))
+                return [[{"tokens": ["ok"]}] for _ in finals]
+
+        sp = FakeSP(pieces=["p"])
+        sp.Load = lambda *a, **k: None
+        fake_ct2 = types.SimpleNamespace(Translator=lambda *a, **k: T())
+        fake_sp_mod = types.SimpleNamespace(SentencePieceProcessor=lambda: sp)
+        with unittest.mock.patch.object(translate_mod, "_assert_vocab_has_target", lambda: None), \
+                unittest.mock.patch.dict("sys.modules",
+                                         {"ctranslate2": fake_ct2, "sentencepiece": fake_sp_mod}), \
+                unittest.mock.patch.object(translate_mod, "_split_segments",
+                                           lambda text: [f"s{i}" for i in range(70)]):
+            out = translate_mod.translate_text("x", 1)
+        self.assertEqual(sizes, [32, 32, 6])
+        self.assertEqual(len(out), 70)
 
 
 if __name__ == "__main__":

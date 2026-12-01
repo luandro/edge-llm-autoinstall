@@ -76,12 +76,55 @@ def canonical_allowed(lock):
     return locked_paths(lock) | set(FIXED_OUTPUT_FILES)
 
 
+def model_inventory_problems(rows):
+    """Validate the canonical role inventory shape (B5b).
+
+    Exactly the five unique model names, each with its REQUIRED explicit role
+    matching the fixed filename->role map. Missing/extra/duplicate name or any
+    role/mapping mismatch is a problem. Shared by both verifiers.
+    """
+    problems = []
+    names = [r.get("name") for r in rows]
+    if len(names) != len(set(names)):
+        problems.append("duplicate model row")
+    if set(names) != set(MODEL_ROLE):
+        problems.append("model rows must be exactly the five model names")
+    for row in rows:
+        name = row.get("name")
+        if name not in MODEL_ROLE:
+            problems.append(f"unexpected model row {name}")
+            continue
+        if not row.get("role"):
+            problems.append(f"model row {name} missing role")
+        elif row["role"] != MODEL_ROLE[name]:
+            problems.append(f"model row {name} role {row['role']!r} != {MODEL_ROLE[name]!r}")
+    return problems
+
+
 def _norm_files(entries):
-    """Normalize model entries to a name-keyed map of pinned size/digest/role."""
+    """Normalize model entries to a name-keyed map of pinned size/digest/role.
+
+    A duplicate name is a hard failure, never a silent dict merge (B5c).
+    """
     out = {}
     for e in entries:
-        out[e["name"]] = (e["bytes"], e.get("digest_kind", "sha256"), e.get("digest"), e.get("role"))
+        name = e["name"]
+        if name in out:
+            fail(f"duplicate files row: {name}")
+        out[name] = (e["bytes"], e.get("digest_kind", "sha256"), e.get("digest"), e.get("role"))
     return out
+
+
+def files_row_problems(entries):
+    """Non-fatal shape problems for a files[] list (duplicate name, B5c)."""
+    problems = []
+    seen = set()
+    for e in entries:
+        name = e.get("name")
+        if name in seen:
+            problems.append(f"duplicate files row: {name}")
+        seen.add(name)
+    return problems
 
 
 def _norm_wheels(wheels):
@@ -109,24 +152,35 @@ def canonical_inventory(lock):
 
     Generated rows (model.bin/config.json/shared_vocabulary.json) take their
     bytes+digest straight from the lock. The two spm rows take size+digest from
-    the matching source_files[] entry named by from_source (C4/C10). Requires a
-    PINNED lock (source_files populated); a BOOTSTRAP lock has null pins here.
+    the matching source_files[] entry named by from_source (C4/C10): an LFS
+    source yields sha256, a non-LFS source yields its git_blob_sha1 (B4). The
+    row shape (five names, required role, fixed mapping) is validated here so
+    both verifiers and the builder agree (B5b).
     """
     source_by_name = {e["name"]: e for e in lock.get("source_files", [])}
     rows = []
     for entry in lock["files"]:
         name = entry["name"]
-        role = entry.get("role") or MODEL_ROLE.get(name)
+        role = entry.get("role")  # REQUIRED; no MODEL_ROLE fallback (B5a).
         if role in ("source_spm", "target_spm"):
             src = source_by_name.get(entry.get("from_source", name))
             if src is None:
                 raise ValueError(f"missing source_files entry for {name}")
+            if src.get("lfs"):
+                kind, digest = "sha256", src.get("sha256")
+            elif src.get("git_blob_sha1"):
+                kind, digest = "git_blob_sha1", src["git_blob_sha1"]
+            else:
+                raise ValueError(f"source_files entry {name} has no digest")
             rows.append({"name": name, "role": role, "bytes": src["bytes"],
-                         "digest_kind": "sha256", "digest": src["sha256"]})
+                         "digest_kind": kind, "digest": digest})
         else:
             rows.append({"name": name, "role": role, "bytes": entry["bytes"],
                          "digest_kind": entry.get("digest_kind", "sha256"),
                          "digest": entry.get("digest")})
+    problems = model_inventory_problems(rows)
+    if problems:
+        raise ValueError("; ".join(problems))
     return rows
 
 
@@ -149,11 +203,16 @@ def pack_json_problems(pack, lock):
     for key in ("id", "repo", "revision", "model_type", "quantization", "direction"):
         if key in lock and data.get(key) != lock[key]:
             problems.append(f"pack.json {key} {data.get(key)!r} != lock {lock[key]!r}")
+    pack_files = data.get("files", [])
+    # Duplicate rows are rejected, never silently merged (B5c).
+    problems.extend(files_row_problems(pack_files))
+    # Exactly five unique names with the fixed role mapping (B5b).
+    problems.extend(model_inventory_problems(pack_files))
     # Canonical role inventory: compare name -> (role, bytes, kind, digest).
     lock_rows = {r["name"]: (r["role"], r["bytes"], r["digest_kind"], r["digest"])
                  for r in canonical_inventory(lock)}
     pack_rows = {}
-    for r in data.get("files", []):
+    for r in pack_files:
         pack_rows[r["name"]] = (r.get("role"), r.get("bytes"), r.get("digest_kind"), r.get("digest"))
     for name in sorted(set(lock_rows) | set(pack_rows)):
         if lock_rows.get(name) != pack_rows.get(name):
@@ -366,6 +425,18 @@ def _output_paths(pack, lock):
     files.append(cache / "requirements.txt")
     for wheel in lock.get("converter", {}).get("build_wheels", []):
         files.append(cache_build / wheel["filename"])
+    # Per-run convert scratch: in/, out/, build-wheels/ and the requirements.txt
+    # staged into the mounted build-wheels dir (B1/B3). Guarded like pack paths.
+    convert_tmp = pack.parent / ".convert-tmp"
+    convert_in = convert_tmp / "in"
+    convert_out = convert_tmp / "out"
+    convert_build = convert_tmp / "build-wheels"
+    dirs.extend([convert_tmp, convert_in, convert_out, convert_build])
+    for name in SOURCE_INPUTS:
+        files.append(convert_in / name)
+    files.append(convert_build / "requirements.txt")
+    for wheel in lock.get("converter", {}).get("build_wheels", []):
+        files.append(convert_build / wheel["filename"])
     partials = [f.with_name(f.name + ".part") for f in files]
     return dirs, files + partials
 
@@ -458,7 +529,13 @@ def _build_convert_tmp(lock, convert_tmp, cache_source, cache_build):
     out_dir = convert_tmp / "out"
     build_dir = convert_tmp / "build-wheels"
     if in_dir.exists() or out_dir.exists() or build_dir.exists():
-        fail(f"convert tmp not empty: {convert_tmp}")
+        # Recover from a previous failed run instead of dead-ending: only a
+        # scratch tree we own (the three subdirs) is removed, fail-closed.
+        for stale in (in_dir, out_dir, build_dir):
+            if stale.is_symlink():
+                fail(f"refuse symlinked convert tmp component: {stale}")
+            if stale.exists():
+                shutil.rmtree(stale)
     in_dir.mkdir(parents=True)
     out_dir.mkdir()
     build_dir.mkdir()
@@ -471,13 +548,21 @@ def _build_convert_tmp(lock, convert_tmp, cache_source, cache_build):
         src = cache_source / name
         if src.is_symlink() or not src.is_file():
             fail(f"missing or symlinked cached input: {src}")
-        entry = by_name[name]
+        entry = by_name.get(name)
+        if entry is None:
+            fail(f"missing source_files entry for staged input: {name}")
+        # Re-check bytes+digest for EVERY staged input; an entry lacking a
+        # usable digest must fail, never be skipped.
+        if src.stat().st_size != entry.get("bytes"):
+            fail(f"cached input size mismatch: {name}")
         if entry.get("lfs"):
-            if sha256_file(src) != entry["sha256"]:
+            if not entry.get("sha256") or sha256_file(src) != entry["sha256"]:
                 fail(f"cached input digest mismatch: {name}")
         elif entry.get("git_blob_sha1"):
             if git_blob_sha1(src) != entry["git_blob_sha1"]:
                 fail(f"cached input git-blob mismatch: {name}")
+        else:
+            fail(f"cached input {name} has no pinned digest")
         dest = in_dir / name
         if dest.is_symlink():
             fail(f"refuse symlinked staged input: {dest}")
@@ -487,11 +572,16 @@ def _build_convert_tmp(lock, convert_tmp, cache_source, cache_build):
     actual = {p.name for p in in_dir.iterdir()}
     if actual != set(SOURCE_INPUTS):
         fail(f"staged /in set {sorted(actual)} != nine inputs")
-    # Seed build-wheels from the cache (read-only source of wheels).
+    # Seed build-wheels from the cache (read-only source of wheels), re-checking
+    # size+digest for every staged build wheel.
     for wheel in lock.get("converter", {}).get("build_wheels", []):
         src = cache_build / wheel["filename"]
         if src.is_symlink() or not src.is_file():
             fail(f"missing or symlinked build wheel: {src}")
+        if src.stat().st_size != wheel.get("bytes"):
+            fail(f"build wheel size mismatch: {wheel['filename']}")
+        if not wheel.get("sha256") or sha256_file(src) != wheel["sha256"]:
+            fail(f"build wheel digest mismatch: {wheel['filename']}")
         shutil.copyfile(src, build_dir / wheel["filename"])
     return in_dir, out_dir, build_dir
 
@@ -522,11 +612,16 @@ def _convert_argv(lock, in_dir, out_dir, build_dir):
 
 
 def _write_requirements(lock, cache_build):
-    """Write /wheels/requirements.txt with file:// lines + --hash=sha256 pins."""
+    """Write requirements.txt with file:// lines + --hash=sha256 pins (B1).
+
+    The file must live INSIDE the directory bind-mounted at /wheels, so the
+    container's `-r /wheels/requirements.txt` resolves. Callers pass the mounted
+    build-wheels dir (<convert-tmp>/build-wheels); the argv references it there.
+    """
     lines = []
     for wheel in lock.get("converter", {}).get("build_wheels", []):
         lines.append(f"file:///wheels/{wheel['filename']} --hash=sha256:{wheel['sha256']}")
-    safe_publish_text(cache_build / "requirements.txt", "\n".join(lines) + "\n")
+    safe_publish_text(Path(cache_build) / "requirements.txt", "\n".join(lines) + "\n")
 
 
 def _collect_outputs(lock, out_dir, in_dir):
@@ -567,6 +662,51 @@ def _move_into_pack(lock, ct2, model_dir):
         tmp.replace(dest)
 
 
+def _stage_build_wheels(lock, cache_build):
+    """Fetch converter.build_wheels[] into the cache, hash-checked (B2)."""
+    cache_build.mkdir(parents=True, exist_ok=True)
+    for wheel in lock.get("converter", {}).get("build_wheels", []):
+        dest = cache_build / wheel["filename"]
+        fetch_file(wheel["url"], dest, wheel["bytes"], wheel["sha256"], "sha256")
+        print(f"Verified build wheel: {wheel['filename']}")
+
+
+def _publish_runtime_wheels(lock, pack):
+    """Fetch lock['wheels'] into pack/wheels/<arch>/<py>/, hash-checked (B2).
+
+    An empty wheel set is valid (a pinned build with no runtime wheels yet must
+    still succeed); once pinned, every listed wheel must be present and verify.
+    """
+    for wheel in lock.get("wheels", []):
+        for arch, py in wheel_target_dir(pack, wheel):
+            dest = pack / "wheels" / arch / py / wheel["filename"]
+            fetch_file(wheel["url"], dest, wheel["bytes"], wheel["sha256"], "sha256")
+            print(f"Verified runtime wheel: {dest.relative_to(pack)}")
+
+
+def _check_reference_preconditions(lock):
+    """Fail fast before any download/docker if the lock cannot convert (should-fix).
+
+    --reference-convert needs a pinned converter image and ALL nine source pins;
+    otherwise the run would download ~470 MB and only then die on a TypeError.
+    """
+    image = (lock.get("converter") or {}).get("image")
+    if not image or not IMAGE_RE.search(image or ""):
+        fail("--reference-convert requires converter.image pinned as name@sha256:<64hex>")
+    by_name = {e.get("name"): e for e in lock.get("source_files", [])}
+    for name in SOURCE_INPUTS:
+        entry = by_name.get(name)
+        if entry is None:
+            fail(f"--reference-convert requires a source_files pin for {name}")
+        if entry.get("bytes") is None:
+            fail(f"--reference-convert requires bytes for source file {name}")
+        if entry.get("lfs"):
+            if not re.fullmatch(r"[0-9a-f]{64}", entry.get("sha256") or ""):
+                fail(f"--reference-convert requires sha256 for LFS source file {name}")
+        elif not entry.get("git_blob_sha1"):
+            fail(f"--reference-convert requires git_blob_sha1 for source file {name}")
+
+
 def convert(args, lock, pack, staging):
     """PINNED build: convert in Docker, verify vs the external lock, publish model/."""
     state = lock_state(lock)
@@ -576,21 +716,26 @@ def convert(args, lock, pack, staging):
     cache_source = cache / "source"
     cache_build = cache / "build-wheels"
     _stage_source_inputs(lock, cache_source)
-    _write_requirements(lock, cache_build)
+    _stage_build_wheels(lock, cache_build)
+    _publish_runtime_wheels(lock, pack)
     convert_tmp = staging / ".convert-tmp"
     convert_tmp.mkdir(parents=True, exist_ok=True)
     in_dir, out_dir, build_dir = _build_convert_tmp(lock, convert_tmp, cache_source, cache_build)
-    _run_convert(lock, in_dir, out_dir, build_dir)
-    ct2 = _collect_outputs(lock, out_dir, in_dir)
-    # PINNED: each generated file must match the lock bytes+digest before moving.
-    for entry in lock["files"]:
-        if entry["name"] not in GENERATED_OUTPUTS:
-            continue
-        path = ct2 / entry["name"]
-        if path.stat().st_size != entry["bytes"] or sha256_file(path) != entry["digest"]:
-            fail(f"converted {entry['name']} does not match the pinned lock")
-    _move_into_pack(lock, ct2, pack / "model")
-    shutil.rmtree(convert_tmp, ignore_errors=True)
+    # B1: requirements.txt must sit in the dir mounted at /wheels.
+    _write_requirements(lock, build_dir)
+    try:
+        _run_convert(lock, in_dir, out_dir, build_dir)
+        ct2 = _collect_outputs(lock, out_dir, in_dir)
+        # PINNED: each generated file must match the lock bytes+digest before moving.
+        for entry in lock["files"]:
+            if entry["name"] not in GENERATED_OUTPUTS:
+                continue
+            path = ct2 / entry["name"]
+            if path.stat().st_size != entry["bytes"] or sha256_file(path) != entry["digest"]:
+                fail(f"converted {entry['name']} does not match the pinned lock")
+        _move_into_pack(lock, ct2, pack / "model")
+    finally:
+        shutil.rmtree(convert_tmp, ignore_errors=True)
 
 
 def reference_convert(args, lock, pack, staging):
@@ -598,32 +743,37 @@ def reference_convert(args, lock, pack, staging):
     state = lock_state(lock)
     if state != "bootstrap":
         fail("--reference-convert is only allowed on a BOOTSTRAP lock (already pinned)")
+    _check_reference_preconditions(lock)
     cache = _cache_dir(pack)
     cache_source = cache / "source"
     cache_build = cache / "build-wheels"
     _stage_source_inputs(lock, cache_source)
-    _write_requirements(lock, cache_build)
+    _stage_build_wheels(lock, cache_build)
     convert_tmp = staging / ".convert-tmp"
     convert_tmp.mkdir(parents=True, exist_ok=True)
     in_dir, out_dir, build_dir = _build_convert_tmp(lock, convert_tmp, cache_source, cache_build)
-    _run_convert(lock, in_dir, out_dir, build_dir)
-    ct2 = _collect_outputs(lock, out_dir, in_dir)
-    print("Reference conversion generated files[] pins:")
-    for entry in lock["files"]:
-        name = entry["name"]
-        if name not in GENERATED_OUTPUTS:
-            continue
-        path = ct2 / name
-        print(f"  {name}: bytes={path.stat().st_size} sha256={sha256_file(path)}")
-    comparator = lock.get("comparator") or {}
-    model_bin = ct2 / "model.bin"
-    verdict = "unknown (comparator model.bin pin not recorded)"
-    want = (comparator.get("model_bin") or {}).get("sha256")
-    if want:
-        verdict = "MATCH" if sha256_file(model_bin) == want else "MISMATCH"
-    print(f"Comparator {comparator.get('repo', 'n/a')}: model.bin {verdict}")
-    print("Reference only; publication dir untouched (no PACK.json/SHA256SUMS/model).")
-    shutil.rmtree(convert_tmp, ignore_errors=True)
+    # B1: requirements.txt must sit in the dir mounted at /wheels.
+    _write_requirements(lock, build_dir)
+    try:
+        _run_convert(lock, in_dir, out_dir, build_dir)
+        ct2 = _collect_outputs(lock, out_dir, in_dir)
+        print("Reference conversion generated files[] pins:")
+        for entry in lock["files"]:
+            name = entry["name"]
+            if name not in GENERATED_OUTPUTS:
+                continue
+            path = ct2 / name
+            print(f"  {name}: bytes={path.stat().st_size} sha256={sha256_file(path)}")
+        comparator = lock.get("comparator") or {}
+        model_bin = ct2 / "model.bin"
+        verdict = "unknown (comparator model.bin pin not recorded)"
+        want = (comparator.get("model_bin") or {}).get("sha256")
+        if want:
+            verdict = "MATCH" if sha256_file(model_bin) == want else "MISMATCH"
+        print(f"Comparator {comparator.get('repo', 'n/a')}: model.bin {verdict}")
+        print("Reference only; publication dir untouched (no PACK.json/SHA256SUMS/model).")
+    finally:
+        shutil.rmtree(convert_tmp, ignore_errors=True)
 
 
 def build(args):
@@ -663,7 +813,10 @@ def build(args):
         if not sys.stdin.isatty() or input("Build OPUS-MT EN->pt-BR translation pack? [y/N] ").strip().lower() != "y":
             fail("no approval; rerun with --yes")
     free = shutil.disk_usage(staging if staging.exists() else Path.home()).free
-    need = sum(f["bytes"] or 0 for f in lock["source_files"]) + 6_000_000_000
+    # Headroom: source inputs + ~1 GB build wheels + output + 5 GB slack.
+    build_total = sum(w["bytes"] for w in lock.get("converter", {}).get("build_wheels", []))
+    need = (sum(f["bytes"] or 0 for f in lock["source_files"])
+            + build_total + 1_000_000_000 + 5_000_000_000)
     if free < need:
         fail(f"low free space: {free} < {need}; keep ~6 GB headroom")
 

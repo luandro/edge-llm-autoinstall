@@ -31,15 +31,24 @@ samples="$(realpath -e -- "$samples")"
 [[ -f "$samples/SHA256SUMS" ]] || { echo "No sample checksums at $samples" >&2; exit 1; }
 ( cd "$samples" && sha256sum --strict -c SHA256SUMS >/dev/null )
 
-# Exactly one nonempty EN: line must exist before docker is invoked.
+# Exactly one nonempty EN: line must exist before docker is invoked. The text
+# after "EN:" must be non-whitespace (an empty EN: line is rejected).
 [[ -f "$samples/REFERENCES.txt" ]] || { echo "No REFERENCES.txt at $samples" >&2; exit 1; }
 en_count="$(grep -c '^EN:' "$samples/REFERENCES.txt" || true)"
 [[ "$en_count" -eq 1 ]] || { echo "Expected exactly one EN: line in REFERENCES.txt, found $en_count" >&2; exit 1; }
+en_text="$(sed -n 's/^EN://p' "$samples/REFERENCES.txt")"
+[[ -n "${en_text//[[:space:]]/}" ]] || { echo "EN: line in REFERENCES.txt is empty" >&2; exit 1; }
 
-if [[ "$plat" != amd64 ]]; then
-  echo "NOT-RUN: aarch64 rehearsal (no arm64 image; LLM EN->PT via qwen35-08b-q4 stays the fallback)"
-  exit 0
-fi
+# Platform handling: amd64 runs; arm64 is NOT-RUN (exit 0); anything else exits 2.
+case "$plat" in
+  amd64) ;;
+  arm64)
+    echo "NOT-RUN: aarch64 rehearsal (no arm64 image; LLM EN->PT via qwen35-08b-q4 stays the fallback)"
+    exit 0 ;;
+  *)
+    echo "Unsupported --platform '$plat' (expected amd64 or arm64)" >&2
+    exit 2 ;;
+esac
 
 docker image inspect edge-usb-rehearsal:amd64 >/dev/null
 docker run --rm --pull never --platform linux/amd64 --network none \
