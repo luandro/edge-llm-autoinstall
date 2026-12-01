@@ -600,6 +600,12 @@ class TestReferenceConvert(unittest.TestCase):
                            "model_bin": {"sha256": "5c2b" + "0" * 60}}}
 
     def _run(self, comparator_match):
+        # When comparator_match is requested, pin the comparator model.bin digest
+        # to the digest of the bytes the fake conversion produces (b"model") so the
+        # MATCH branch in reference_convert actually runs; otherwise leave the
+        # deliberately-wrong pin so the MISMATCH branch runs.
+        if comparator_match:
+            self.lock["comparator"]["model_bin"]["sha256"] = sha256_bytes(b"model")
         ct2 = self.staging / "ct2"
         ct2.mkdir()
         (ct2 / "model.bin").write_bytes(b"model")
@@ -643,6 +649,8 @@ class TestReferenceConvert(unittest.TestCase):
         self.assertIn("model.bin", out)
         self.assertIn("sha256=", out)
         self.assertIn("Comparator", out)
+        self.assertIn("MATCH", out)
+        self.assertNotIn("MISMATCH", out)
         self.assertNotIn("Published", out)
         self.assertFalse((self.pack / "PACK.json").exists())
         self.assertFalse((self.pack / "SHA256SUMS").exists())
@@ -650,6 +658,7 @@ class TestReferenceConvert(unittest.TestCase):
     def test_comparator_mismatch_recorded(self):
         out = self._run(False)
         self.assertIn("MISMATCH", out)
+        self.assertNotIn("MATCH", out.replace("MISMATCH", ""))
         self.assertNotIn("Published", out)
 
 
@@ -1837,6 +1846,44 @@ class TestRunnerBatchBound(unittest.TestCase):
             out = translate_mod.translate_text("x", 1)
         self.assertEqual(sizes, [32, 32, 6])
         self.assertEqual(len(out), 70)
+
+
+class TestExpectPtKeywords(unittest.TestCase):
+    """--expect-pt must exit nonzero when PT keywords are missing, zero when present."""
+
+    def _run_main(self, outputs):
+        argv = ["translate.py", "--text", "hello", "--expect-pt"]
+        fake_outputs = list(outputs)
+
+        def fake_translate(text, threads):
+            return fake_outputs
+
+        buf = io.StringIO()
+        with unittest.mock.patch.object(translate_mod, "verify_pack", lambda: 10), \
+                unittest.mock.patch.object(translate_mod, "target_dir",
+                                           lambda: ("x86_64", "cp311")), \
+                unittest.mock.patch.object(translate_mod, "unzip_wheels",
+                                           lambda arch, py, dest: None), \
+                unittest.mock.patch.object(translate_mod, "translate_text", fake_translate), \
+                unittest.mock.patch.object(translate_mod.sys, "argv", argv), \
+                contextlib.redirect_stdout(buf):
+            rc = translate_mod.main()
+        return rc, buf.getvalue()
+
+    def test_missing_keyword_fails(self):
+        # Output lacks "nove": expect a nonzero exit and a FAIL verdict.
+        for outputs in (["reunião sexta"], ["reunião", "sexta"], ["foo bar"]):
+            with self.subTest(outputs=outputs):
+                rc, out = self._run_main(outputs)
+                self.assertNotEqual(rc, 0)
+                self.assertIn("FAIL", out)
+                self.assertNotIn("PASS", out)
+
+    def test_all_keywords_pass(self):
+        # All three keywords present (across lines): expect zero exit and PASS.
+        rc, out = self._run_main(["reunião", "sexta nove"])
+        self.assertEqual(rc, 0)
+        self.assertIn("PASS", out)
 
 
 if __name__ == "__main__":
