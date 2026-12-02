@@ -169,9 +169,11 @@ class DetectProfileTest(unittest.TestCase):
         real = subprocess.run(
             ["bash", "-c",
              'for d in /sys/class/drm/card*/device/vendor; do '
-             '[ -r "$d" ] && { cat "$d"; exit 0; }; done; exit 0'],
+             'v="$(cat "$d" 2>/dev/null)"; '
+             'case "$v" in 0x1002|0x8086) printf "%s" "$v"; exit 0;; esac; '
+             'done; exit 0'],
             capture_output=True, text=True).stdout.strip()
-        # Map the real vendor id to the DETECTOR's name (0x10de -> none).
+        # Map the real vendor id to the DETECTOR's name (0x10de/other -> none).
         det_name = {"0x1002": "amd", "0x8086": "intel"}.get(real, "none")
         # Fixture must be a vendor the detector can emit and differ from real.
         fixture_name = next(v for v in ("amd", "intel") if v != det_name)
@@ -408,10 +410,13 @@ class DiskLvmTest(unittest.TestCase):
             "printf 'lvm  1  1\\n'\n", encoding="utf-8")
         # Fake lvs: emit the LV path and the requested free count, and record
         # that it ran so the --plan test can assert it is NOT called in plan.
+        # An empty lv_path yields EMPTY lvs stdout (so awk parses an empty path).
         (bin_dir / "lvs").write_text(
             "#!/usr/bin/env bash\n"
             f"printf 'x\\n' > \"{Path(tmp) / 'lvs.called'}\"\n"
-            f"printf '{lv_path} {free_count}\\n'\n", encoding="utf-8")
+            f"if [[ -z '{lv_path}' ]]; then printf '\\n'; "
+            f"else printf '%s %s\\n' '{lv_path}' '{free_count}'; fi\n",
+            encoding="utf-8")
         # Fake lvextend: record its argv so the test can assert the target.
         (bin_dir / "lvextend").write_text(
             "#!/usr/bin/env bash\n"
@@ -463,6 +468,8 @@ class DiskLvmTest(unittest.TestCase):
             res = self._run(tmp, plan=0, free_count=42, lv_path="")
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertFalse((Path(tmp) / "lvextend.args").exists())
+            self.assertIn("could not resolve a usable LV path",
+                          res.stdout + res.stderr)
             self.assertNotIn("break: only meaningful", res.stderr)
 
     def test_lvm_skips_on_dm_path(self):

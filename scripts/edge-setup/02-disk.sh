@@ -94,8 +94,8 @@ case "$action" in
       lv_path="$(awk 'NR==1 {print $1}' <<<"$lvs_out")"
       free_count="$(awk 'NR==1 {print $2}' <<<"$lvs_out")"
     fi
-    # Never hand lvextend a /dev/dm-N path; require a usable LV path.
-    if [[ -z "$lv_path" || "$lv_path" == /dev/dm-* ]]; then
+    # Never hand lvextend a /dev/dm-N path; require a usable /dev/* LV path.
+    if [[ -z "$lv_path" || "$lv_path" != /dev/* || "$lv_path" == /dev/dm-* ]]; then
       log "SKIP+report: could not resolve a usable LV path from lvs for $src"
     elif [[ "$free_count" =~ ^[0-9]+$ ]] && (( free_count > 0 )); then
       # Only extend when the VG actually has free extents.
