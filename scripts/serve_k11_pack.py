@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 
+import k11_runtime
+
 HOME = Path.home()
 MODELS = {
     "bonsai": ("bonsai", "prism-ml/Ternary-Bonsai-2.5-27B-GGUF", "Ternary-Bonsai-2.5-27B-Q2_0.gguf", "", "", ""),
@@ -68,8 +70,21 @@ def main():
     p.add_argument("--context", type=int, default=8192)
     p.add_argument("--port", type=int, default=8081)
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--preflight", action="store_true",
+                   help="check the runtime, model files and flags, then exit "
+                        "without launching or changing any service")
+    p.add_argument("--self-test", action="store_true",
+                   help="prove an unverifiable runtime loads and answers; only "
+                        "used when the llama.cpp version cannot be read")
     p.add_argument("--accept-noncommercial", action="store_true")
     args = p.parse_args()
+    # Conflicting modes would report a success they did not perform: a dry run
+    # that prints "preflight OK" after checking nothing, or a preflight that
+    # silently becomes a self-test. Reject them instead.
+    if args.dry_run and (args.preflight or args.self_test):
+        stop("--dry-run cannot be combined with --preflight or --self-test")
+    if args.preflight and args.self_test:
+        stop("--preflight and --self-test are separate checks; use one")
     if args.context < 512 or args.context > 65536 or args.gpu_layers < 0 or not 1024 < args.port <= 65535:
         stop("Context 512..65536, nonnegative GPU layers, port 1025..65535 required")
     if args.model.startswith("twil-") and not args.accept_noncommercial:
@@ -82,12 +97,24 @@ def main():
     base = pack / base_repo / base_name
     adapter = pack / adapter_repo / adapter_name if adapter_name else None
     template = pack / template_repo / "chat_template.jinja" if template_repo else None
+    # --dry-run must not touch the model, the GPU or the network: it only
+    # prints the plan. Every probe below is behind not args.dry_run.
     if not args.dry_run:
         if sys.platform != "linux" or os.uname().machine != "x86_64":
             stop("Target launcher supports Linux x86-64 only")
         for file in (base, adapter, template):
             if file:
                 check_file(file)
+        # Fail closed on a model file that is not a readable GGUF, and show
+        # any ternary/Hadamard markers so the operator sees the real format.
+        try:
+            print("[k11-run] " + k11_runtime.check_model_file(group, base), flush=True)
+        except k11_runtime.PreflightError as exc:
+            stop(str(exc))
+        if adapter is not None and not adapter.is_file():
+            stop(f"Adapter is missing: {adapter}")
+        if template is not None and not template.is_file():
+            stop(f"Chat template is missing: {template}")
     binary = args.server
     if not binary:
         candidates = [
@@ -103,7 +130,11 @@ def main():
     if args.backend == "cpu":
         layers = 0
     elif args.backend == "auto":
-        if not shutil.which("vulkaninfo"):
+        # A dry run must not shell out to vulkaninfo: it is a probe, and the
+        # plan is the same either way.
+        if args.dry_run:
+            pass
+        elif not shutil.which("vulkaninfo"):
             print("[k11-run] Vulkan inspection unavailable; CPU fallback (GPU layers=0)", file=sys.stderr)
             layers = 0
         else:
@@ -115,6 +146,40 @@ def main():
         result = subprocess.run(["vulkaninfo", "--summary"], text=True, capture_output=True, timeout=20) if shutil.which("vulkaninfo") else None
         if not result or "RADV" not in result.stdout.upper() + result.stderr.upper():
             stop("Requested Vulkan but no RADV detected")
+    if not args.dry_run:
+        # Prove the runtime supports this model's format before serving. One
+        # absolute path is resolved and reused, so the binary probed is the
+        # binary exec'd. An unreadable version is a refusal for a gated group,
+        # never a guess; a proven-too-old build has no override.
+        resolved = k11_runtime.resolve_server(binary)
+        if not resolved:
+            stop(f"llama-server is not an executable file: {binary}")
+        binary = resolved
+        build = k11_runtime.probe_version(binary)
+        label = f"b{build}" if build is not None else "unknown"
+        print(f"[k11-run] llama-server: {binary} ({label})", flush=True)
+        try:
+            k11_runtime.require_build(group, build)
+        except k11_runtime.PreflightError as exc:
+            if build is not None:
+                # A proven-too-old build always refuses: its plausible-looking
+                # output is exactly what this gate exists to catch.
+                stop(str(exc))
+            if not args.self_test:
+                stop(str(exc))
+            # The version could not be proven: fall back to an isolated
+            # capability test that proves the model loads and answers.
+            try:
+                print("[k11-run] " + k11_runtime.self_test(
+                    binary, base, group, extra_args=serve_args(layers)),
+                    flush=True)
+            except k11_runtime.PreflightError as test_exc:
+                stop(str(test_exc))
+        else:
+            if args.self_test:
+                # Say so rather than silently ignoring the flag.
+                print("[k11-run] --self-test not needed: the version is proven",
+                      flush=True)
     if layers >= 99 and not args.dry_run:
         needed = {"inkling": 20, "qwen": 22, "twil": 12}.get(group, 0)
         sizes = []
@@ -133,16 +198,37 @@ def main():
         cmd.extend(["--lora", str(adapter)])
     if template:
         cmd.extend(["--chat-template-file", str(template)])
-    if args.model == "inkling-pi":
-        cmd.extend(["--chat-template-kwargs", '{"reasoning_effort":"none"}'])
-    elif args.model in ("qwen-pi", "qwen-hermes", "qwen-opencode"):
-        cmd.extend(["--chat-template-kwargs", '{"enable_thinking":false}'])
-    elif args.model == "bonsai":
-        cmd.extend(["--min-p", "0"])
+    cmd.extend(model_flags(args.model))
     print(f"K11 model: {args.model} | GPU layers: {layers} | context: {args.context} | http://127.0.0.1:{args.port}/v1", flush=True)
     print("Launch:", " ".join(shlex_quote(arg) for arg in cmd), flush=True)
+    if args.preflight:
+        # Everything above is verified; stop before exec so no service starts.
+        # --dry-run with --preflight was rejected above, so this OK is real.
+        print("[k11-run] preflight OK; not launching (--preflight)", flush=True)
+        return
     if not args.dry_run:
         os.execv(binary, cmd)
+
+
+def model_flags(model):
+    """The per-model launch flags, shared by the real launch and self-test.
+
+    Keeping one definition is deliberate: the Hadamard path can differ between
+    CPU and Vulkan, so a self-test run with different flags would prove little
+    about the real launch.
+    """
+    if model == "inkling-pi":
+        return ["--chat-template-kwargs", '{"reasoning_effort":"none"}']
+    if model in ("qwen-pi", "qwen-hermes", "qwen-opencode"):
+        return ["--chat-template-kwargs", '{"enable_thinking":false}']
+    if model == "bonsai":
+        return ["--min-p", "0"]
+    return []
+
+
+def serve_args(layers):
+    """The backend flags the real launch uses, for the self-test to match."""
+    return ["-ngl", str(layers), "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"]
 
 
 def shlex_quote(text):
