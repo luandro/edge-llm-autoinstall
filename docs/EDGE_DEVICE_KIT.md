@@ -108,3 +108,41 @@ phase input hash; an unchanged phase is SKIPPED on rerun. A failed phase writes
 `/var/lib/edge-setup/FAILED` with the phase name and log path; logs are 0600 and
 never contain the token. `scripts/rehearse-edge-vm.sh --dry-run` prints the
 planned QEMU invocations and launches nothing.
+
+## P3 status (llm + stt install logic, 2026-12-01)
+
+Phases `08-llm` and `09-stt` now carry real install LOGIC (free tier, no
+downloads, no VM, no real copy/start in tests). Both follow the P2 contract:
+load `lib.sh`, `state_is_done` SKIP only when `PLAN==0`, `--plan` prints the
+plan and changes nothing, ERR trap writes `FAILED`, logs 0600, idempotent.
+
+`08-llm` reads the profile's `primary_llm`/`alt_llm_a`/`alt_llm_b` artifact ids
+plus `accel` (cpu|vulkan) and `context` (65536) from the 01-detect state (or
+live detection under `--plan`). It copies each referenced GGUF (pulling in
+non-standalone adapter dependencies, e.g. `lfm3-hermes-lora-f16` needs
+`lfm3-17b-q4`) and the matching `llama-server` (CPU build, or
+`llama-server-vulkan` when `accel==vulkan`) from `EDGE_SETUP_KIT_ROOT` into
+`/opt/edge/llm/` via the P2 `usb_copy` helper, after a free-space check. It
+renders one `<id>.args` per primary+alt (context 65536, 4 threads, ubatch 128;
+Vulkan adds `-ngl 99 -fa on -ctk/-ctv q8_0`; the LFM3 base+LoRA runs merged).
+Units: `edge-llm.service` runs the PRIMARY (the merged Hermes adapter when the
+role carries one, else the first id) on `127.0.0.1:8080`; `edge-llm@.service`
+is the disabled alternatives template (`edgectl ab <id>` swaps); an optional
+`edge-router-llm.service` on `127.0.0.1:8081` (D2/D3 Tier-2) is disabled by
+default. The G1 health check reads REAL `n_ctx` from `GET /v1/models`: below
+64000 it falls back to the D1 decision (primary becomes `qwen35-08b-q4`, the
+fallback is recorded in state) on `pi5-4gb`, and fails closed on D2/D3.
+
+`09-stt` unzips the Parakeet pack wheels into `/opt/edge/stt/venv` WITHOUT pip
+(stdlib `zipfile`, the `scripts/stt-pack/transcribe.py` pattern) plus the model,
+installs the `/opt/edge/stt/hermes-stt` wrapper (ffmpeg -> 16 kHz mono WAV ->
+<=28 s energy-based silence chunks -> `transcribe.py` per chunk ->
+`<output_dir>/transcript.txt`, fail-closed on empty), and the `whisper-cli` +
+`ggml-base.bin` alt (`EDGE_STT_ENGINE=whisper`). A smoke test on the kit's
+`samples/sample-pt.wav` must produce a nonempty transcript.
+
+Deferred to P5/physical (target-only): the real portable Vulkan `llama-server`
+build, the real operator-provided Parakeet pack + model, and the actual G1 64K
+fit on a Pi 5 4 GB. Tests drive both phases with a fixture kit of FAKE
+gguf/llama-server/pack files + fake pack wheels and stubbed systemd/curl/ffmpeg
+(`tests/test_edge_setup_llm_stt.py`, 10 cases).

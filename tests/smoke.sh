@@ -290,3 +290,46 @@ grep -Fq 'known artifact bytes' <<<"$es_plan" || { echo 'FAIL: edge-setup --plan
 [[ -z "$(find "$es_tmp/log" -type f 2>/dev/null)" ]] || { echo 'FAIL: --plan wrote a log'; exit 1; }
 [[ ! -e "$es_tmp/FAILED" ]] || { echo 'FAIL: --plan wrote FAILED'; exit 1; }
 echo 'PASS: edge-setup --plan against a fixture sysroot'
+
+# Edge-setup P3 (08 llm + 09 stt): syntax, the offline unittest suite, and a
+# --plan fixture run for each phase (no root, no copy, no server start).
+bash -n scripts/edge-setup/08-llm.sh scripts/edge-setup/09-stt.sh
+python3 -m py_compile tests/test_edge_setup_llm_stt.py
+python3 -m unittest tests.test_edge_setup_llm_stt >/dev/null
+echo 'PASS: edge-setup 08/09 unittest suite'
+p3_tmp="$(mktemp -d)"
+trap 'rm -rf -- "$p3_tmp"' EXIT
+p3_root="$p3_tmp/sysroot"
+mkdir -p "$p3_root/proc/device-tree"
+printf 'x86_64' > "$p3_root/proc/device-tree/arch"
+printf 'MemTotal:        16384000 kB\n' > "$p3_root/proc/meminfo"
+p3_kit="$p3_tmp/kit"
+mkdir -p "$p3_kit/portable/$(uname -m)"
+printf '#!/bin/true\n' > "$p3_kit/portable/$(uname -m)/llama-server"
+# A --plan run of 08 against a fixture kit prints the copy/args plan, no change.
+p3_llm_plan="$(EDGE_SETUP_PLAN=1 EDGE_SETUP_PROFILE=nuc-16gb \
+  EDGE_SETUP_SYSROOT="$p3_root" EDGE_SETUP_KIT_ROOT="$p3_kit" \
+  EDGE_SETUP_STATE_DIR="$p3_tmp/state" EDGE_SETUP_LOG_DIR="$p3_tmp/log" \
+  EDGE_SETUP_FAILED_FILE="$p3_tmp/FAILED" EDGE_SETUP_PROFILES_JSON="$PWD/scripts/usb-build/device-profiles.json" \
+  bash scripts/edge-setup/08-llm.sh 2>&1)"
+grep -Fq 'PLAN would copy lfm3-17b-q4' <<<"$p3_llm_plan" || { echo 'FAIL: 08 --plan copy'; exit 1; }
+grep -Fq 'PLAN would render' <<<"$p3_llm_plan" || { echo 'FAIL: 08 --plan render'; exit 1; }
+# A --plan run of 09 prints the unzip/wrapper plan, no change.
+p3_stt_plan="$(EDGE_SETUP_PLAN=1 EDGE_SETUP_PROFILE=nuc-16gb \
+  EDGE_SETUP_SYSROOT="$p3_root" EDGE_SETUP_KIT_ROOT="$p3_kit" \
+  EDGE_SETUP_STATE_DIR="$p3_tmp/state" EDGE_SETUP_LOG_DIR="$p3_tmp/log" \
+  EDGE_SETUP_FAILED_FILE="$p3_tmp/FAILED" EDGE_SETUP_PROFILES_JSON="$PWD/scripts/usb-build/device-profiles.json" \
+  bash scripts/edge-setup/09-stt.sh 2>&1)"
+grep -Fq 'PLAN would unzip' <<<"$p3_stt_plan" || { echo 'FAIL: 09 --plan unzip'; exit 1; }
+# A --plan run must leave ZERO state/log/FAILED behind for both phases.
+[[ -z "$(find "$p3_tmp/state" -type f 2>/dev/null)" ]] || { echo 'FAIL: P3 --plan wrote state'; exit 1; }
+[[ ! -e "$p3_tmp/FAILED" ]] || { echo 'FAIL: P3 --plan wrote FAILED'; exit 1; }
+# A negative: 08 with no kit root fails closed (nonzero).
+if EDGE_SETUP_PLAN=0 EDGE_SETUP_PROFILE=nuc-16gb \
+   EDGE_SETUP_SYSROOT="$p3_root" EDGE_SETUP_KIT_ROOT="" \
+   EDGE_SETUP_STATE_DIR="$p3_tmp/state2" EDGE_SETUP_LOG_DIR="$p3_tmp/log2" \
+   EDGE_SETUP_FAILED_FILE="$p3_tmp/FAILED2" EDGE_SETUP_PROFILES_JSON="$PWD/scripts/usb-build/device-profiles.json" \
+   bash scripts/edge-setup/08-llm.sh >/dev/null 2>&1; then
+  echo 'FAIL: 08 real run without a kit should fail closed'; exit 1
+fi
+echo 'PASS: edge-setup 08/09 --plan fixtures and negative'
