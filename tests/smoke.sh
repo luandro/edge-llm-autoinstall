@@ -252,3 +252,41 @@ if python3 scripts/translation-pack/build_translation_pack.py --staging "$PWD/do
   echo 'FAIL: translation pack accepted a docs/ staging path'; exit 1
 fi
 echo 'PASS: translation OPUS pack dry-run plan and staging rejection'
+
+# Edge-setup P2 skeleton: syntax, detect unit tests, and --plan against a
+# fixture sysroot (no root, no block device, no changes).
+bash -n edge-setup.sh scripts/rehearse-edge-vm.sh
+for f in scripts/edge-setup/*.sh; do bash -n "$f"; done
+python3 -m py_compile tests/test_edge_setup_detect.py
+python3 -m unittest tests.test_edge_setup_detect >/dev/null
+echo 'PASS: edge-setup syntax and detect unittest suite'
+es_tmp="$(mktemp -d)"
+# Append to the existing EXIT trap (line ~90) instead of replacing it, so the
+# earlier USB fixture cleanup still runs.
+trap 'rm -rf -- "$es_tmp"' EXIT
+es_root="$es_tmp/sysroot"
+mkdir -p "$es_root/proc/device-tree"
+printf 'x86_64' > "$es_root/proc/device-tree/arch"
+printf 'MemTotal:        16384000 kB\n' > "$es_root/proc/meminfo"
+es_plan="$(EDGE_SETUP_SYSROOT="$es_root" EDGE_SETUP_STATE_DIR="$es_tmp/state" \
+  EDGE_SETUP_LOG_DIR="$es_tmp/log" EDGE_SETUP_FAILED_FILE="$es_tmp/FAILED" \
+  bash scripts/edge-setup/edge-setup.sh --plan 2>&1)"
+grep -Fq 'profile=nuc-16gb' <<<"$es_plan" || { echo 'FAIL: edge-setup --plan profile'; exit 1; }
+if EDGE_SETUP_SYSROOT="$es_root" EDGE_SETUP_STATE_DIR="$es_tmp/state" \
+   EDGE_SETUP_LOG_DIR="$es_tmp/log" EDGE_SETUP_FAILED_FILE="$es_tmp/FAILED" \
+   bash scripts/edge-setup/edge-setup.sh --plan --profile gmktec-32gb >/dev/null 2>&1; then
+  echo 'FAIL: edge-setup --plan accepted an override below the RAM minimum'; exit 1
+fi
+# An unknown --profile must fail the plan closed (nonzero), not print a plan.
+if EDGE_SETUP_SYSROOT="$es_root" EDGE_SETUP_STATE_DIR="$es_tmp/state" \
+   EDGE_SETUP_LOG_DIR="$es_tmp/log" EDGE_SETUP_FAILED_FILE="$es_tmp/FAILED" \
+   bash scripts/edge-setup/edge-setup.sh --plan --profile no-such-profile >/dev/null 2>&1; then
+  echo 'FAIL: edge-setup --plan accepted an unknown profile'; exit 1
+fi
+# The plan must print the model byte totals from the P1 device-plan.
+grep -Fq 'known artifact bytes' <<<"$es_plan" || { echo 'FAIL: edge-setup --plan byte totals'; exit 1; }
+# A --plan run must leave ZERO state/log/FAILED files behind.
+[[ -z "$(find "$es_tmp/state" -type f 2>/dev/null)" ]] || { echo 'FAIL: --plan wrote state'; exit 1; }
+[[ -z "$(find "$es_tmp/log" -type f 2>/dev/null)" ]] || { echo 'FAIL: --plan wrote a log'; exit 1; }
+[[ ! -e "$es_tmp/FAILED" ]] || { echo 'FAIL: --plan wrote FAILED'; exit 1; }
+echo 'PASS: edge-setup --plan against a fixture sysroot'

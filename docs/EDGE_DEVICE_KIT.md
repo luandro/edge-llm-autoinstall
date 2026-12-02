@@ -83,3 +83,28 @@ following plan ideals are PLANNED ids and are deliberately NOT referenced as
 hard dependencies: `lfm3-hermes-merged-q4` (merged GGUF), a portable Vulkan
 `llama-server` build, and promotion of the Parakeet candidate to a locked
 artifact.
+## P2 status (skeleton, 2026-12-01)
+
+The edge-setup framework and skeleton phases are in place, free tier, no
+downloads, no VM runs. Real logic: `00-preflight`, `01-detect`, `02-disk`,
+`03-swap`, `05-time`, `06-network`, `07-users`. Stubs that record state and
+print a TODO: `04-os-deps` (P5) and `12-services` (P4).
+
+`02-disk` resolves the root source (stripping any `[subvol]` suffix and
+canonicalising with `readlink -f`), walks the `lsblk` ancestor chain, and skips
++ reports when any ancestor is `crypt`/`raid*`; it grows a `part` with
+`growpart` + resize, and an `lvm` root with `lvextend` only when the VG has free
+extents. `03-swap` writes the zram config from the profile and caps the swapfile
+at `min(RAM, 4 GiB)` = 4096 MiB. Both phases are DRY under `--plan` and in the
+test sysroot: they print the plan and change nothing. A real run still requires
+root and a verified kit. `EDGE_SETUP_SYSROOT` is honoured only when
+`EDGE_SETUP_PLAN=1`; a real run always detects from
+`/proc/device-tree/model` + `/proc/meminfo`.
+
+`--plan` prints the detected profile, the disk/swap/deps/model plan and the
+`usb_manifest.py device-plan` byte totals, then exits 0 without changes.
+Idempotency: `/var/lib/edge-setup/state/<phase>.done` holds the kit rev and the
+phase input hash; an unchanged phase is SKIPPED on rerun. A failed phase writes
+`/var/lib/edge-setup/FAILED` with the phase name and log path; logs are 0600 and
+never contain the token. `scripts/rehearse-edge-vm.sh --dry-run` prints the
+planned QEMU invocations and launches nothing.
