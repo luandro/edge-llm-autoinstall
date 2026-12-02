@@ -66,7 +66,8 @@ log "profile=$profile chunk=${chunk_s}s arch=$arch py=$py"
 if (( ${EDGE_SETUP_PLAN:-0} == 1 )); then
   log "PLAN would unzip $pack/wheels/$arch/$py/*.whl -> $venv (no pip)"
   log "PLAN would copy $pack/model -> $dest/model"
-  log "PLAN would install $dest/hermes-stt wrapper (ffmpeg -> 16k mono -> <=${chunk_s}s chunks -> transcribe.py)"
+  log "PLAN would install $dest/hermes-stt wrapper (ffmpeg -> 16k mono -> <=${chunk_s}s chunks -> installed runner)"
+  log "PLAN would install $dest/transcribe_installed.py (loads $dest/venv + $dest/model, prints ONLY transcript)"
   log "PLAN would install whisper-cli + ggml-base.bin alt (EDGE_STT_ENGINE=whisper)"
   log "PLAN would smoke-test $kit/samples/sample-pt.wav (nonempty transcript required)"
   log "PLAN $PHASE ok (no changes)"
@@ -103,6 +104,23 @@ else
   fail "$PHASE" "missing Parakeet model: $pack/model"
 fi
 
+# The installed runner: transcribe one WAV with the Parakeet model ALREADY under
+# $dest (venv + model). It loads from $dest/venv and $dest/model, never the kit,
+# never re-verifies or re-unzips wheels, and prints ONLY the transcript (no
+# "Verified ..." line) so the wrapper's empty-transcript check fails closed.
+cat >"$dest/transcribe_installed.py" <<'PYEOF'
+#!/usr/bin/env python3
+import os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(here, "venv"))
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["TRANSFORMERS_OFFLINE"] = "1"
+import onnx_asr
+model = onnx_asr.load_model("nemo-conformer-tdt", os.path.join(here, "model"), quantization="int8")
+sys.stdout.write(model.recognize(sys.argv[1]) or "")
+PYEOF
+chmod 0755 -- "$dest/transcribe_installed.py"
+
 # Whisper alt engine: whisper-cli + ggml-base.bin.
 whisper_src="$kit/portable/$arch/whisper-cli"
 [[ -f "$whisper_src" ]] || whisper_src="$kit/whisper-cli"
@@ -133,29 +151,43 @@ wav="\$tmp/a.wav"
 ffmpeg -nostdin -v error -i "\$in" -ac 1 -ar 16000 -c:a pcm_s16le "\$wav"
 chunk_dir="\$tmp/chunks"
 mkdir -p -- "\$chunk_dir"
-# Split into <=${chunk_s}s chunks on energy-based silence (ffmpeg silencedetect).
+# Split into <=${chunk_s}s chunks on energy-based silence. audioop was removed in
+# Python 3.13 (the kit ships cp313 wheels), so compute RMS manually from the
+# 16-bit PCM frames with the stdlib `array` module (no audioop, host-Python safe).
 python3 - "\$wav" "\$chunk_dir" ${chunk_s} <<'PYEOF'
-import sys, wave, contextlib, audioop
+import sys, wave, contextlib, array
 wav, outdir, chunk_s = sys.argv[1], sys.argv[2], int(sys.argv[3])
 with contextlib.closing(wave.open(wav, "rb")) as w:
     rate = w.getframerate(); n = w.getnframes(); ch = w.getnchannels(); sw = w.getsampwidth()
     raw = w.readframes(n)
 maxf = int(rate * chunk_s)
+frame = rate * ch * sw  # bytes per second
+
+def rms(p, win):
+    # RMS over the frames [p, p+win); 16-bit samples via array (no audioop).
+    seg = raw[p * frame:(p + win) * frame]
+    if not seg:
+        return 0
+    if sw == 2:
+        a = array.array("h"); a.frombytes(seg)
+        if not a:
+            return 0
+        return (sum(x * x for x in a) / len(a)) ** 0.5
+    return sum(seg) / len(seg)  # fallback proxy for non-16-bit input
+
 # Energy-based silence split: scan frames, cut at low-energy points near the cap.
-frame = rate * ch * sw
-cuts, start = [], 0
-pos = 0
+cuts, start, pos = [], 0, 0
 while pos + maxf < n:
     # Look for the quietest 0.25 s window in the last 2 s of the segment.
-    win = int(rate*0.25); best, bestcut = 1<<31, pos+maxf
-    scan = max(pos, pos+maxf-2*rate)
+    win = int(rate * 0.25); best, bestcut = 1 << 31, pos + maxf
+    scan = max(pos, pos + maxf - 2 * rate)
     p = scan
     while p + win <= pos + maxf:
-        rms = audioop.rms(raw[p*frame:(p+win)*frame], sw) or 0
-        if rms < best:
-            best, bestcut = rms, p
+        r = rms(p, win)
+        if r < best:
+            best, bestcut = r, p
         p += win
-    cut = bestcut if best < 800 else pos+maxf
+    cut = bestcut if best < 800 else pos + maxf
     cuts.append((start, cut)); start = cut; pos = cut
 cuts.append((start, n))
 idx = 0
@@ -164,7 +196,7 @@ for (a, b) in cuts:
         continue
     with contextlib.closing(wave.open(f"{outdir}/c{idx:04d}.wav", "wb")) as o:
         o.setnchannels(ch); o.setsampwidth(sw); o.setframerate(rate)
-        o.writeframes(raw[a*frame:b*frame])
+        o.writeframes(raw[a * frame:b * frame])
     idx += 1
 print(idx)
 PYEOF
@@ -178,7 +210,10 @@ if [[ "\$engine" == whisper ]]; then
 else
   for c in "\$chunk_dir"/*.wav; do
     [[ -f "\$c" ]] || continue
-    seg="\$(PYTHONPATH=$dest/venv python3 "$pack/run/transcribe.py" "\$c" 2>/dev/null || true)"
+    # Installed runner (loads $dest/venv + $dest/model, prints ONLY the
+    # transcript). Filter any stray "Verified N pack files." line so the
+    # empty-transcript check below still fails closed.
+    seg="\$(PYTHONPATH=$dest/venv python3 "$dest/transcribe_installed.py" "\$c" 2>/dev/null | grep -v -E '^Verified [0-9]+ pack files?\\.?\$' || true)"
     text="\$text \$seg"
   done
 fi

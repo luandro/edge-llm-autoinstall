@@ -57,8 +57,12 @@ def make_kit(kit, profile, accel):
     prof = json.loads(PROFILES.read_text())["devices"][profile]
     binname = "llama-server-vulkan" if accel == "vulkan" else "llama-server"
     (kit / "portable" / arch).mkdir(parents=True, exist_ok=True)
-    (kit / "portable" / arch / binname).write_text("#!/bin/true\n")
-    (kit / "portable" / arch / binname).chmod(0o755)
+    # Always ship BOTH binaries: a Vulkan profile still needs the CPU llama-server
+    # for the Tier-2 router (which always runs on the CPU).
+    for bn in ("llama-server", "llama-server-vulkan"):
+        p = kit / "portable" / arch / bn
+        p.write_text("#!/bin/true\n")
+        p.chmod(0o755)
     for role in ("primary_llm", "alt_llm_a", "alt_llm_b", "tier2_llm"):
         for aid in prof["roles"].get(role, []):
             rel = arts[aid]["kit_path"].replace("{arch}", arch)
@@ -73,7 +77,17 @@ def make_kit(kit, profile, accel):
         whl_dir.mkdir(parents=True, exist_ok=True)
         whl = whl_dir / "onnx_asr-0.0.0-py3-none-any.whl"
         with zipfile.ZipFile(whl, "w") as zf:
-            zf.writestr("onnx_asr/__init__.py", "# fake\n")
+            # Functional fake: load_model().recognize() returns FAKE_STT_TEXT
+            # (default a nonempty transcript). The installed runner prints ONLY
+            # this value, so a "Verified ..." FAKE_STT_TEXT must be filtered by
+            # the wrapper and still fail closed on empty.
+            zf.writestr("onnx_asr/__init__.py",
+                        "import os\n"
+                        "class _M:\n"
+                        "    def recognize(self, wav):\n"
+                        "        return os.environ.get('FAKE_STT_TEXT', 'fake transcript')\n"
+                        "def load_model(*a, **k):\n"
+                        "    return _M()\n")
     (kit / "packs" / "stt-parakeet" / "model").mkdir(parents=True, exist_ok=True)
     (kit / "packs" / "stt-parakeet" / "model" / "model.bin").write_text("FAKE MODEL\n")
     (kit / "packs" / "stt-parakeet" / "run").mkdir(parents=True, exist_ok=True)
@@ -137,16 +151,34 @@ class Base(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def env(self, profile, plan, accel="cpu", extra_bin=None, health_nctx=65536):
+    def env(self, profile, plan, accel="cpu", extra_bin=None, health_nctx=65536,
+            health_after=None, props_nctx=0):
         make_sysroot(self.sysroot, "x86_64",
                      16384 if profile != "gmktec-32gb" else 32768)
         make_kit(self.kit, profile, accel)
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir(exist_ok=True)
+        # Stateful curl stub: the FIRST /v1/models call returns health_nctx (the
+        # server still loading / primary), later calls return health_after (the
+        # restarted fallback). /props returns props_nctx. The models body nests
+        # the live value under data[0].meta.n_ctx (llama-server's real shape).
+        if health_after is None:
+            health_after = health_nctx
+        cnt_file = self.tmp / "curl_count"
         stubs = {
             "systemctl": "exit 0\n",
-            # curl emits a valid /v1/models body so health_n_ctx parses n_ctx.
-            "curl": f"printf '%s' '{{\"data\":[{{\"n_ctx\":{health_nctx}}}]}}'\n",
+            "curl": (
+                "#!/usr/bin/env bash\n"
+                f'cnt="{cnt_file}"\n'
+                'c="$(cat "$cnt" 2>/dev/null || printf 0)"\n'
+                'c=$((c + 1)); printf "%s" "$c" > "$cnt"\n'
+                'if [[ "$*" == *"/props"* ]]; then\n'
+                f'  printf \'%s\' \'{{"default_generation_settings":{{"n_ctx":{props_nctx}}}}}\'\n'
+                '  exit 0\n'
+                'fi\n'
+                f'if [[ "$c" -le 1 ]]; then val={health_nctx}; else val={health_after}; fi\n'
+                'printf \'%s\' "{\\"data\\":[{\\"meta\\":{\\"n_ctx\\":$val}}]}"\n'
+            ),
             # df prints a header + a data row; the phase reads NR==2 field 4.
             "df": ("printf '%s\\n' "
                    "'Filesystem 1B-blocks Used Available Use% Mounted' "
@@ -233,6 +265,28 @@ class LlmRealRunTest(Base):
         self.assertTrue((self.state / "08-llm.done").is_file())
         # primary enabled, alternatives + router disabled
         self.assertTrue((self.usrbin / "edgectl").is_file())
+        # The unit ExecStart runs a launcher (.sh), NOT a literal @file (systemd
+        # does not expand @file and llama-server does not read argfiles).
+        unit = (units / "edge-llm.service").read_text()
+        exec_line = next(l for l in unit.splitlines() if l.startswith("ExecStart="))
+        self.assertNotIn("@", exec_line)
+        self.assertTrue(exec_line.strip().endswith(".sh"))
+        self.assertTrue((dest / "lfm3-hermes-lora-f16.sh").is_file())
+        # The launcher actually passes the parsed .args tokens to the binary:
+        # replace the copied binary with one that records its argv, run the
+        # primary launcher, and check the merged base + --lora args arrive.
+        rec = self.tmp / "argv.txt"
+        fake_bin = dest / "llama-server"
+        fake_bin.write_text('#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > "%s"\n' % (rec,))
+        fake_bin.chmod(0o755)
+        subprocess.run([str(dest / "lfm3-hermes-lora-f16.sh")], check=True)
+        argv = rec.read_text().split()
+        self.assertIn("--lora", argv)
+        self.assertIn("-c", argv)
+        self.assertIn("65536", argv)
+        self.assertTrue(any(t.endswith("LFM3-1.7B-Q4_K_M.gguf") for t in argv))
+        self.assertTrue(any(t.endswith("LFM3-1.7B-harbor-hermes-lora-F16.gguf") for t in argv))
+        self.assertTrue((self.state / "08-llm.done").is_file())
         # rerun -> SKIP
         res2 = self.run_phase(LLM, env)
         self.assertIn("SKIP 08-llm", res2.stderr)
@@ -249,11 +303,22 @@ class LlmRealRunTest(Base):
         self.assertIn("-ngl", primary)
         router = (dest / "qwen35-08b-q4.router.args").read_text().split()
         self.assertIn("8081", router)
-        self.assertIn("q8_0", router)
+        # The Tier-2 router ALWAYS runs CPU-only (no -ngl/-fa/q8_0) even on a
+        # Vulkan profile: the main LLM owns the iGPU.
+        self.assertNotIn("q8_0", router)
+        self.assertNotIn("-ngl", router)
+        self.assertNotIn("-fa", router)
+        # The router launcher execs the CPU binary, and that binary was copied.
+        self.assertTrue((dest / "llama-server").is_file())
+        router_sh = (dest / "qwen35-08b-q4.router.sh").read_text()
+        self.assertIn("/llama-server\"", router_sh)
+        self.assertNotIn("llama-server-vulkan", router_sh)
 
     def test_g1_fallback_d1(self):
-        # D1 with n_ctx below 64000 -> fallback to qwen35-08b-q4, recorded.
-        env = self.env("pi5-4gb", plan=0, health_nctx=4096)
+        # D1 with n_ctx below 64000 -> fallback to qwen35-08b-q4, recorded. The
+        # restarted fallback comes up healthy (health_after), so the re-check
+        # passes and the phase records done.
+        env = self.env("pi5-4gb", plan=0, health_nctx=4096, health_after=65536)
         res = self.run_phase(LLM, env)
         self.assertEqual(res.returncode, 0, res.stderr)
         combined = res.stdout + res.stderr
@@ -262,6 +327,25 @@ class LlmRealRunTest(Base):
         self.assertIn("g1_fallback=qwen35-08b-q4", done)
         dest = self.opt / "edge" / "llm"
         self.assertTrue((dest / "qwen35-08b-q4.args").is_file())
+        self.assertTrue((dest / "qwen35-08b-q4.sh").is_file())
+
+    def test_g1_fallback_d1_also_low_fails(self):
+        # D1 fallback that is ALSO below 64000 must fail closed (no done state).
+        env = self.env("pi5-4gb", plan=0, health_nctx=4096, health_after=4096)
+        res = self.run_phase(LLM, env)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertTrue(self.failed.is_file())
+        self.assertIn("fallback also below 64000", self.failed.read_text())
+        self.assertFalse((self.state / "08-llm.done").is_file())
+
+    def test_g1_nctx_from_props(self):
+        # /v1/models has no n_ctx (0) but /props default_generation_settings.n_ctx
+        # reports a healthy value -> the phase reads it and succeeds.
+        env = self.env("nuc-16gb", plan=0, health_nctx=0, props_nctx=65536)
+        res = self.run_phase(LLM, env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        done = (self.state / "08-llm.done").read_text()
+        self.assertIn("n_ctx=65536", done)
 
     def test_g1_fail_closed_d2(self):
         # D2 with n_ctx below 64000 -> fail closed (nonzero, FAILED marker).
@@ -290,6 +374,7 @@ class SttTest(Base):
         self.assertEqual(res.returncode, 0, res.stderr)
         dest = self.opt / "edge" / "stt"
         self.assertTrue((dest / "hermes-stt").is_file())
+        self.assertTrue((dest / "transcribe_installed.py").is_file())
         self.assertTrue((dest / "venv" / "onnx_asr" / "__init__.py").is_file())
         self.assertTrue((dest / "whisper-cli").is_file())
         self.assertTrue((dest / "ggml-base.bin").is_file())
@@ -301,16 +386,23 @@ class SttTest(Base):
         self.assertIn("SKIP 09-stt", res2.stderr)
 
     def test_empty_transcript_fails(self):
-        # A kit whose transcribe runner prints nothing -> empty -> fail closed.
-        # env() builds the fixture kit, so overwrite the runner AFTER env().
+        # The installed runner prints a "Verified N pack files." line and an
+        # EMPTY transcript. The wrapper must filter the Verified line and still
+        # fail closed (the kit is gone after install, so the old kit-runner
+        # override no longer applies).
         env = self.env("nuc-16gb", plan=0)
-        runner = self.kit / "packs" / "stt-parakeet" / "run" / "transcribe.py"
-        runner.write_text("import sys\npass\n")
+        env["FAKE_STT_TEXT"] = "Verified 3 pack files."
         res = self.run_phase(STT, env)
         self.assertNotEqual(res.returncode, 0)
         combined = (res.stdout + res.stderr).lower()
         self.assertIn("empty transcript", combined)
         self.assertTrue(self.failed.is_file())
+        # The installed runner exists and loads from $dest (not the kit).
+        dest = self.opt / "edge" / "stt"
+        runner = (dest / "transcribe_installed.py").read_text()
+        self.assertIn("venv", runner)
+        self.assertIn("model", runner)
+        self.assertNotIn("run/transcribe.py", runner)
 
     def test_whisper_alt_engine(self):
         # The fixture whisper-cli emits a transcript; the wrapper copies it to

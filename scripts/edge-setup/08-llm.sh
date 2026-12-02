@@ -74,7 +74,9 @@ import json, sys
 prof = json.load(open(sys.argv[1], encoding="utf-8"))["devices"][sys.argv[2]]
 art = {a["id"]: a for a in json.load(open(sys.argv[3], encoding="utf-8"))["artifacts"]}
 seen, total = set(), 0
-for role in ("primary_llm", "alt_llm_a", "alt_llm_b"):
+# tier2_llm is the optional Tier-2 router (D2/D3): its GGUF must be on disk too,
+# so it counts toward the free-space requirement.
+for role in ("primary_llm", "alt_llm_a", "alt_llm_b", "tier2_llm"):
     for aid in prof["roles"].get(role, []):
         if aid in seen or aid not in art:
             continue
@@ -96,8 +98,10 @@ free_check() {
 # The LFM3 base+LoRA pair runs merged (base + --lora); a standalone id runs on
 # its own. Vulkan adds -ngl 99 -fa on -ctk/-ctv q8_0; CPU keeps the default KV.
 # $2 (optional) overrides the port (the Tier-2 router uses 8081).
+# $3 (optional) == 1 forces CPU args (no -ngl/-fa/q8_0) regardless of accel: the
+# Tier-2 router always runs on the CPU while the main LLM owns the iGPU.
 render_args() {
-  local id="$1" standalone="$2" port="${3:-8080}" base="" lora=""
+  local id="$1" standalone="$2" port="${3:-8080}" force_cpu="${4:-0}" base="" lora=""
   if [[ "$standalone" == 1 ]]; then
     printf -- '-m %s/%s -c %s -t 4 --ubatch-size 128 --host 127.0.0.1 --port %s --alias %s' \
       "$dest" "$(artifact_filename "$id")" "$context" "$port" "$id"
@@ -108,7 +112,7 @@ render_args() {
     printf -- '-m %s/%s --lora %s/%s -c %s -t 4 --ubatch-size 128 --host 127.0.0.1 --port %s --alias %s' \
       "$dest" "$base" "$dest" "$lora" "$context" "$port" "$id"
   fi
-  if [[ "$accel" == vulkan ]]; then
+  if [[ "$accel" == vulkan && "$force_cpu" != 1 ]]; then
     printf ' -ngl 99 -fa on -ctk q8_0 -ctv q8_0'
   fi
 }
@@ -174,9 +178,10 @@ print("\n".join(d["roles"].get(sys.argv[3], [])))
 PY
 )
 
-# The unique artifact ids to copy (primary + alts; tier2 is the optional router).
+# The unique artifact ids to copy (primary + alts + the Tier-2 router). The
+# router (tier2_llm, D2/D3) is copied too: edge-router-llm.service points at it.
 copy_ids=()
-for id in "${primary_ids[@]}" "${alt_a_ids[@]}" "${alt_b_ids[@]}"; do
+for id in "${primary_ids[@]}" "${alt_a_ids[@]}" "${alt_b_ids[@]}" "${tier2_ids[@]}"; do
   [[ -n "$id" ]] || continue
   copy_ids+=("$id")
   # Pull in non-standalone adapter dependencies (the base GGUF).
@@ -195,15 +200,18 @@ if (( ${EDGE_SETUP_PLAN:-0} == 1 )); then
     log "PLAN would copy $id -> $dest/$(artifact_filename "$id")"
   done
   log "PLAN would copy $kit/$bin_name -> $dest/$bin_name"
+  if [[ "$accel" == vulkan ]] && (( ${#tier2_ids[@]} )) && [[ -n "${tier2_ids[0]:-}" ]]; then
+    log "PLAN would copy $kit/llama-server (CPU) -> $dest/llama-server (Tier-2 router binary)"
+  fi
   for id in "${primary_ids[@]}" "${alt_a_ids[@]}" "${alt_b_ids[@]}"; do
     [[ -n "$id" ]] || continue
-    log "PLAN would render $dest/$id.args: $(render_args "$id" "$(artifact_standalone "$id")")"
+    log "PLAN would render $dest/$id.args + launcher $dest/$id.sh: $(render_args "$id" "$(artifact_standalone "$id")")"
   done
   log "PLAN would write edge-llm.service (primary ${primary_ids[0]:-none}) + edge-llm@.service (alts, disabled)"
-  if (( ${#tier2_ids[@]} )); then
-    log "PLAN would write edge-router-llm.service on 127.0.0.1:8081 (disabled, D2/D3)"
+  if (( ${#tier2_ids[@]} )) && [[ -n "${tier2_ids[0]:-}" ]]; then
+    log "PLAN would render $dest/${tier2_ids[0]}.router.args + launcher (CPU args) and write edge-router-llm.service on 127.0.0.1:8081 (disabled, D2/D3)"
   fi
-  log "PLAN would health-check GET /v1/models (n_ctx >= 64000); D1 -> qwen35-08b-q4 fallback if below; D2/D3 fail closed"
+  log "PLAN would health-check GET /v1/models (n_ctx >= 64000, polling up to 300 s); D1 -> qwen35-08b-q4 fallback if below; D2/D3 fail closed"
   log "PLAN $PHASE ok (no changes)"
   exit 0
 fi
@@ -228,17 +236,41 @@ src_bin="$kit/portable/$arch/$bin_name"
 [[ -f "$src_bin" ]] || src_bin="$kit/$bin_name"
 [[ -f "$src_bin" ]] || fail "$PHASE" "missing $bin_name in kit"
 usb_copy "$src_bin" "$dest/$bin_name" 0755 || fail "$PHASE" "copy failed for $bin_name"
+# On a Vulkan profile with a Tier-2 router, the router runs on the CPU binary
+# while the main LLM owns the iGPU, so the CPU llama-server must also be present.
+if [[ "$accel" == vulkan ]] && (( ${#tier2_ids[@]} )) && [[ -n "${tier2_ids[0]:-}" ]]; then
+  src_cpu="$kit/portable/$arch/llama-server"
+  [[ -f "$src_cpu" ]] || src_cpu="$kit/llama-server"
+  [[ -f "$src_cpu" ]] || fail "$PHASE" "missing CPU llama-server for the Tier-2 router"
+  usb_copy "$src_cpu" "$dest/llama-server" 0755 || fail "$PHASE" "copy failed for CPU llama-server"
+fi
 log "copied ${#copied[@]} artifact(s) + $bin_name"
 
-# Render one .args per primary + alt (systemd argfile: one token per line).
-# systemd reads the ExecStart argv from an argfile: one shell-quoted token per
-# line, no $(cat) and no fragile in-place edits.
-render_argfile() { render_args "$1" "$(artifact_standalone "$1")" "${2:-8080}" | tr ' ' '\n'; }
+# Render one .args per primary + alt AND a small launcher <id>.sh that reads the
+# .args and execs the binary with them. systemd does NOT expand @file for a
+# non-executable argument and llama-server does NOT read @file argfiles, so the
+# unit ExecStart runs the launcher (never a literal @file).
+render_argfile() { render_args "$1" "$(artifact_standalone "$1")" "${2:-8080}" "${3:-0}" | tr ' ' '\n'; }
+# render_launcher <id> <args-file> <launcher-file> [binary]: write a launcher that
+# reads the rendered .args (one token per line) and execs the binary with them.
+render_launcher() {
+  local id="$1" argsfile="$2" out="$3" bin="${4:-$bin_name}"
+  cat >"$out" <<EOF
+#!/usr/bin/env bash
+# Launcher for $id: read the rendered .args (one token per line) and exec the
+# llama-server binary with them (systemd/llama-server do not expand @file).
+set -Eeuo pipefail
+mapfile -t argv < "$argsfile"
+exec "$dest/$bin" "\${argv[@]}"
+EOF
+  chmod 0755 -- "$out"
+}
 render_ids=("${primary_ids[@]}" "${alt_a_ids[@]}" "${alt_b_ids[@]}")
 for id in "${render_ids[@]}"; do
   [[ -n "$id" ]] || continue
   render_argfile "$id" >"$dest/$id.args"
   chmod 0644 -- "$dest/$id.args"
+  render_launcher "$id" "$dest/$id.args" "$dest/$id.sh"
 done
 
 # --- systemd units.
@@ -265,7 +297,7 @@ Wants=network-online.target
 Type=simple
 User=edge
 Group=edge
-ExecStart=$dest/$bin_name @$dest/$primary.args
+ExecStart=$dest/$primary.sh
 Restart=on-failure
 RestartSec=3
 WorkingDirectory=/var/lib/edge
@@ -289,7 +321,7 @@ After=network-online.target
 Type=simple
 User=edge
 Group=edge
-ExecStart=$dest/$bin_name @$dest/%i.args
+ExecStart=$dest/%i.sh
 Restart=on-failure
 RestartSec=3
 WorkingDirectory=/var/lib/edge
@@ -303,11 +335,14 @@ WantedBy=multi-user.target
 EOF
 chmod 0644 -- "$units/edge-llm@.service"
 
-# Optional Tier-2 router LLM on :8081 (D2/D3), disabled by default.
+# Optional Tier-2 router LLM on :8081 (D2/D3), disabled by default. The router
+# ALWAYS runs on the CPU binary with CPU args (no -ngl/-fa/q8_0) regardless of
+# the profile accel: on a Vulkan profile the main LLM owns the iGPU.
 if (( ${#tier2_ids[@]} )) && [[ -n "${tier2_ids[0]:-}" ]]; then
   r="${tier2_ids[0]}"
-  render_argfile "$r" 8081 >"$dest/$r.router.args"
+  render_argfile "$r" 8081 1 >"$dest/$r.router.args"
   chmod 0644 -- "$dest/$r.router.args"
+  render_launcher "$r (router)" "$dest/$r.router.args" "$dest/$r.router.sh" "llama-server"
   cat >"$units/edge-router-llm.service" <<EOF
 [Unit]
 Description=edge Tier-2 router LLM ($r)
@@ -317,7 +352,7 @@ After=network-online.target
 Type=simple
 User=edge
 Group=edge
-ExecStart=$dest/$bin_name @$dest/$r.router.args
+ExecStart=$dest/$r.router.sh
 Restart=on-failure
 RestartSec=3
 WorkingDirectory=/var/lib/edge
@@ -342,7 +377,7 @@ case "\${1:-}" in
     id="\${2:?usage: edgectl ab <id>}"
     f="$dest/\$id.args"
     [[ -f "\$f" ]] || { echo "no such alternative: \$id" >&2; exit 1; }
-    sed -i "s#^ExecStart=.*#ExecStart=$dest/$bin_name @\$f#" \\
+    sed -i "s#^ExecStart=.*#ExecStart=$dest/\$id.sh#" \\
       "$units/edge-llm.service"
     systemctl daemon-reload
     systemctl restart edge-llm.service
@@ -359,18 +394,45 @@ systemctl disable edge-llm@.service edge-router-llm.service >/dev/null 2>&1 || t
 systemctl restart edge-llm.service 2>/dev/null || true
 
 # --- G1 health check: GET /v1/models must report n_ctx >= 64000 (real metadata).
+# Read the live n_ctx from the server: data[0].n_ctx, else data[0].meta.n_ctx
+# (llama-server nests the live value there), else /props
+# default_generation_settings.n_ctx. n_ctx_train is NEVER used (it is the
+# training cap, not the running context).
 health_n_ctx() {
-  curl -fsS --max-time 300 http://127.0.0.1:8080/v1/models 2>/dev/null \
-    | python3 -c 'import json,sys
+  local models mn props
+  models="$(curl -fsS --max-time 5 http://127.0.0.1:8080/v1/models 2>/dev/null || true)"
+  mn="$(printf '%s' "$models" | python3 -c 'import json,sys
 try:
     d=json.load(sys.stdin)
     m=d["data"][0]
-    print(int(m.get("n_ctx") or m.get("context_length") or 0))
+    print(int(m.get("n_ctx") or (m.get("meta") or {}).get("n_ctx") or 0))
 except Exception:
-    print(0)'
+    print(0)' 2>/dev/null || printf 0)"
+  [[ "${mn:-0}" -gt 0 ]] && { printf '%s' "$mn"; return 0; }
+  props="$(curl -fsS --max-time 5 http://127.0.0.1:8080/props 2>/dev/null || true)"
+  printf '%s' "$props" | python3 -c 'import json,sys
+try:
+    d=json.load(sys.stdin)
+    print(int((d.get("default_generation_settings") or {}).get("n_ctx") or 0))
+except Exception:
+    print(0)' 2>/dev/null || printf 0
 }
-log "health check: GET /v1/models (n_ctx >= 64000)"
-n_ctx="$(health_n_ctx || printf 0)"
+# wait_n_ctx: poll the health endpoint until the server reports a positive n_ctx
+# or EDGE_LLM_HEALTH_TIMEOUT seconds elapse (default 300). Echoes the n_ctx (0 on
+# timeout). A single curl while the model is still loading would be refused and
+# read as 0, causing a false G1 fallback / fail, so we must wait for readiness.
+wait_n_ctx() {
+  local timeout="${EDGE_LLM_HEALTH_TIMEOUT:-300}" waited=0 n
+  while :; do
+    n="$(health_n_ctx || printf 0)"
+    [[ "${n:-0}" -gt 0 ]] && { printf '%s' "$n"; return 0; }
+    (( waited >= timeout )) && { printf 0; return 0; }
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
+log "health check: GET /v1/models (n_ctx >= 64000, polling up to ${EDGE_LLM_HEALTH_TIMEOUT:-300}s)"
+n_ctx="$(wait_n_ctx || printf 0)"
 if [[ "$n_ctx" -lt 64000 ]]; then
   if [[ "$profile" == pi5-4gb ]]; then
     # Gate G1 fallback (D1): primary becomes qwen35-08b-q4 @64K; record it.
@@ -378,13 +440,19 @@ if [[ "$n_ctx" -lt 64000 ]]; then
     log "G1 FAIL on $profile: n_ctx=$n_ctx < 64000 -> D1 fallback primary=$fb @${context}"
     render_argfile "$fb" >"$dest/$fb.args"
     chmod 0644 -- "$dest/$fb.args"
-    sed -i "s#^ExecStart=.*#ExecStart=$dest/$bin_name @$dest/$fb.args#" \
+    render_launcher "$fb" "$dest/$fb.args" "$dest/$fb.sh"
+    sed -i "s#^ExecStart=.*#ExecStart=$dest/$fb.sh#" \
       "$units/edge-llm.service"
     systemctl daemon-reload 2>/dev/null || true
     systemctl restart edge-llm.service 2>/dev/null || true
+    # Re-check the fallback: do not mark done without a healthy fallback.
+    fb_ctx="$(wait_n_ctx || printf 0)"
+    if [[ "$fb_ctx" -lt 64000 ]]; then
+      fail "$PHASE" "G1 fallback also below 64000 on $profile: n_ctx=$fb_ctx < 64000"
+    fi
     mark_done "$PHASE" "$hash" "profile=$profile" "accel=$accel" \
-      "g1_fallback=$fb" "primary=$fb"
-    log "done $PHASE (D1 G1 fallback to $fb)"
+      "g1_fallback=$fb" "primary=$fb" "n_ctx=$fb_ctx"
+    log "done $PHASE (D1 G1 fallback to $fb, n_ctx=$fb_ctx)"
     exit 0
   fi
   fail "$PHASE" "G1 fail-closed on $profile: n_ctx=$n_ctx < 64000"
