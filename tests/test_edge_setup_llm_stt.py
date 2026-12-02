@@ -70,9 +70,9 @@ def make_kit(kit, profile, accel):
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_text(f"FAKE GGUF {aid}\n")
     # STT pack: a real zip wheel so the stdlib unzip works + model + runner.
-    # Build wheels for every supported python so the phase (which uses the
-    # /usr/bin/python3 on PATH) finds a matching cpXY dir.
-    for py in ("cp311", "cp312", "cp313"):
+    # Build wheels for the supported pythons AND a range around the host so the
+    # fixture is portable across CI images (e.g. cp314) and dev hosts.
+    for py in ("cp310", "cp311", "cp312", "cp313", "cp314", "cp315"):
         whl_dir = kit / "packs" / "stt-parakeet" / "wheels" / arch / py
         whl_dir.mkdir(parents=True, exist_ok=True)
         whl = whl_dir / "onnx_asr-0.0.0-py3-none-any.whl"
