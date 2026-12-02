@@ -85,6 +85,13 @@ def make_kit(kit, profile, accel):
                         "import os\n"
                         "class _M:\n"
                         "    def recognize(self, wav):\n"
+                        "        log = os.environ.get('FAKE_STT_CHUNKLOG')\n"
+                        "        if log:\n"
+                        "            import wave\n"
+                        "            with wave.open(wav, 'rb') as w:\n"
+                        "                dur = w.getnframes() / float(w.getframerate())\n"
+                        "            with open(log, 'a') as fh:\n"
+                        "                fh.write('%f\\n' % dur)\n"
                         "        return os.environ.get('FAKE_STT_TEXT', 'fake transcript')\n"
                         "def load_model(*a, **k):\n"
                         "    return _M()\n")
@@ -403,6 +410,29 @@ class SttTest(Base):
         self.assertIn("venv", runner)
         self.assertIn("model", runner)
         self.assertNotIn("run/transcribe.py", runner)
+
+    def test_chunks_are_at_most_28s(self):
+        # A recording longer than the 28 s cap must be split into several chunks,
+        # each <= 28 s (blocker 6 regression: `frame` was bytes/second, so the
+        # whole 60 s recording landed in one chunk and the rest were empty).
+        env = self.env("nuc-16gb", plan=0)
+        res = self.run_phase(STT, env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        dest = self.opt / "edge" / "stt"
+        long_wav = self.tmp / "long.wav"
+        _write_wav(long_wav, seconds=60)
+        chunklog = self.tmp / "chunks.log"
+        run_env = dict(env)
+        run_env["FAKE_STT_CHUNKLOG"] = str(chunklog)
+        out = self.tmp / "out"
+        r = subprocess.run([str(dest / "hermes-stt"), str(long_wav), str(out)],
+                           capture_output=True, text=True, env=run_env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        durs = [float(x) for x in chunklog.read_text().split()]
+        self.assertGreaterEqual(len(durs), 2, durs)
+        self.assertLessEqual(max(durs), 28.0, durs)
+        self.assertAlmostEqual(sum(durs), 60.0, delta=1.0)
+        self.assertTrue((out / "transcript.txt").read_text().strip())
 
     def test_whisper_alt_engine(self):
         # The fixture whisper-cli emits a transcript; the wrapper copies it to

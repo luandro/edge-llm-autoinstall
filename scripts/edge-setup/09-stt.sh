@@ -161,7 +161,7 @@ with contextlib.closing(wave.open(wav, "rb")) as w:
     rate = w.getframerate(); n = w.getnframes(); ch = w.getnchannels(); sw = w.getsampwidth()
     raw = w.readframes(n)
 maxf = int(rate * chunk_s)
-frame = rate * ch * sw  # bytes per second
+frame = ch * sw  # bytes per frame; `a`,`b`,`p`,`win` are FRAME indices
 
 def rms(p, win):
     # RMS over the frames [p, p+win); 16-bit samples via array (no audioop).
