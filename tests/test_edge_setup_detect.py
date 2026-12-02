@@ -161,32 +161,39 @@ class DetectProfileTest(unittest.TestCase):
     def test_sysroot_ignored_by_drm_when_not_plan(self):
         """A real run (plan=0) must ignore the sysroot DRM fixture.
 
-        Host-independent: read the real /sys DRM vendor first, then advertise
-        the opposite vendor in the fixture. With plan=0 the real /sys is read,
-        so DRM_VENDOR must equal the real host vendor, not the fixture's.
+        Host-independent: call edge_detect_drm_vendor directly with plan=0 and a
+        SYSROOT fixture advertising a vendor the detector CAN emit (amd/intel)
+        that differs from the real host. With plan=0 the real /sys is read, so
+        the result must equal the real host vendor, never the fixture's.
         """
         real = subprocess.run(
             ["bash", "-c",
              'for d in /sys/class/drm/card*/device/vendor; do '
              '[ -r "$d" ] && { cat "$d"; exit 0; }; done; exit 0'],
             capture_output=True, text=True).stdout.strip()
-        # Map the real vendor id to a name; default to "amd" if unknown/absent.
-        vendor_names = {"0x1002": "amd", "0x10de": "nvidia", "0x8086": "intel"}
-        real_name = vendor_names.get(real, "amd")
-        fixture_name = "nvidia" if real_name != "nvidia" else "amd"
-        fixture_id = {"amd": "0x1002", "nvidia": "0x10de",
-                      "intel": "0x8086"}[fixture_name]
+        # Map the real vendor id to the DETECTOR's name (0x10de -> none).
+        det_name = {"0x1002": "amd", "0x8086": "intel"}.get(real, "none")
+        # Fixture must be a vendor the detector can emit and differ from real.
+        fixture_name = next(v for v in ("amd", "intel") if v != det_name)
+        fixture_id = {"amd": "0x1002", "intel": "0x8086"}[fixture_name]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "nuc"
             make_sysroot(root, "x86_64", 16384)
             card = root / "sys" / "class" / "drm" / "card0" / "device"
             card.mkdir(parents=True)
             (card / "vendor").write_text(fixture_id + "\n", encoding="utf-8")
-            res = run_detect(root, "nuc-16gb", plan=0)
+            env = {"PATH": "/usr/bin:/bin",
+                   "EDGE_SETUP_PROFILES_JSON": str(PROFILES),
+                   "EDGE_SETUP_PLAN": "0",
+                   "EDGE_SETUP_SYSROOT": str(root)}
+            script = (f'set -Eeuo pipefail; source "{ES / "lib.sh"}"; '
+                      f'source "{DETECT}"; edge_detect_drm_vendor')
+            res = subprocess.run(["bash", "-c", script], env=env,
+                                 capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, res.stderr)
             # plan=0 reads the real /sys, so the fixture vendor must NOT leak.
-            self.assertNotEqual(fields(res.stdout).get("DRM_VENDOR"),
-                               fixture_name)
+            self.assertEqual(res.stdout.strip(), det_name)
+            self.assertNotEqual(res.stdout.strip(), fixture_name)
 
     def test_arch_none_host_fallback(self):
         """arch=None fixture falls back to uname; no unbound-variable crash."""
@@ -391,7 +398,7 @@ class DiskLvmTest(unittest.TestCase):
     lv_path (never /dev/dm-N) only when free_count > 0, stay DRY under --plan.
     """
 
-    def _run(self, tmp, plan, free_count):
+    def _run(self, tmp, plan, free_count, lv_path="/dev/vg0/root"):
         bin_dir = Path(tmp) / "bin"
         bin_dir.mkdir()
         # Fake lsblk: the root source is an LVM leaf.
@@ -404,7 +411,7 @@ class DiskLvmTest(unittest.TestCase):
         (bin_dir / "lvs").write_text(
             "#!/usr/bin/env bash\n"
             f"printf 'x\\n' > \"{Path(tmp) / 'lvs.called'}\"\n"
-            f"printf '/dev/vg0/root {free_count}\\n'\n", encoding="utf-8")
+            f"printf '{lv_path} {free_count}\\n'\n", encoding="utf-8")
         # Fake lvextend: record its argv so the test can assert the target.
         (bin_dir / "lvextend").write_text(
             "#!/usr/bin/env bash\n"
@@ -448,6 +455,23 @@ class DiskLvmTest(unittest.TestCase):
             # In --plan the lvs query must NOT actually run (no lock, no
             # unprivileged failure): the fake lvs records its invocation.
             self.assertFalse((Path(tmp) / "lvs.called").exists())
+
+    def test_lvm_skips_on_empty_lv_path(self):
+        # Empty lvs output -> no usable LV path -> SKIP, never lvextend, no
+        # `break`-in-case fall-through.
+        with tempfile.TemporaryDirectory() as tmp:
+            res = self._run(tmp, plan=0, free_count=42, lv_path="")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse((Path(tmp) / "lvextend.args").exists())
+            self.assertNotIn("break: only meaningful", res.stderr)
+
+    def test_lvm_skips_on_dm_path(self):
+        # A /dev/dm-N path (readlink -f of /dev/mapper) must be rejected, never
+        # handed to lvextend.
+        with tempfile.TemporaryDirectory() as tmp:
+            res = self._run(tmp, plan=0, free_count=42, lv_path="/dev/dm-3")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse((Path(tmp) / "lvextend.args").exists())
 
 
 if __name__ == "__main__":
