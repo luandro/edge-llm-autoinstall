@@ -189,6 +189,10 @@ def _read_exact(stream, count):
 
 
 def _read_string(stream, budget):
+    # Charge the 8-byte length prefix too, so the budget matches the bytes
+    # actually read: an array of empty strings would otherwise read 8 bytes
+    # per unit charged.
+    budget.spend(8)
     length = int.from_bytes(_read_exact(stream, 8), "little")
     if length > _MAX_STRING_BYTES:
         raise ValueError("GGUF string too long")
@@ -301,32 +305,50 @@ def _free_port():
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+def _group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def _stop_process(process):
     """Terminate the whole process group, then reap it.
 
     `--server` may be a wrapper script, so signalling only the direct child
-    can leave the real server holding the port and GPU memory. The group is
-    killed, waited on, and killed again if it will not die.
+    can leave the real server holding the port and GPU memory. The process
+    was started with start_new_session=True, so its PID is the group ID; that
+    ID is used directly because os.getpgid() fails once the wrapper has been
+    reaped, while its descendants can still be running. The group is
+    signalled even when the wrapper has already exited.
     """
-    if process.poll() is not None:
-        return
+    pgid = process.pid
     try:
-        os.killpg(os.getpgid(process.pid), signal.SIGTERM)
-    except (OSError, ProcessLookupError):
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        pass
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if process.poll() is not None and not _group_alive(pgid):
+            return
+        time.sleep(0.1)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
         pass
     try:
         process.wait(timeout=15)
-        return
     except subprocess.TimeoutExpired:
         pass
-    try:
-        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-    except (OSError, ProcessLookupError):
-        pass
-    try:
-        process.wait(timeout=15)
-    except subprocess.TimeoutExpired:
-        pass
+
+
+_SELF_TEST_MAX_TOKENS = 64
+_THINK_RE = re.compile(r"<think>.*?(</think>|$)", re.DOTALL | re.IGNORECASE)
 
 
 def self_test(binary, model, group, extra_args=(), timeout=180):
@@ -349,7 +371,8 @@ def self_test(binary, model, group, extra_args=(), timeout=180):
         raise PreflightError(f"no llama-server to self-test: {binary!r}")
     port = _free_port()
     cmd = [resolved, "-m", str(model), "--host", "127.0.0.1", "--port", str(port),
-           "-c", "512", "-n", "16", "--alias", "k11-self-test", *extra_args]
+           "-c", "1024", "-n", str(_SELF_TEST_MAX_TOKENS), "--jinja",
+           "--alias", "k11-self-test", *extra_args]
     try:
         process = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL,
@@ -361,7 +384,12 @@ def self_test(binary, model, group, extra_args=(), timeout=180):
         payload = json.dumps({
             "model": "k11-self-test",
             "messages": [{"role": "user", "content": "Reply with the word OK."}],
-            "max_tokens": 16, "temperature": 0,
+            "max_tokens": _SELF_TEST_MAX_TOKENS, "temperature": 0,
+            # Reasoning templates (Bonsai's Qwen base) open a <think> block by
+            # default; reasoning tokens would eat the budget and leave an
+            # empty answer from a compatible runtime. Ask for none.
+            "chat_template_kwargs": {"enable_thinking": False},
+            "reasoning_effort": "none",
         }).encode("utf-8")
         request = urllib.request.Request(
             f"http://127.0.0.1:{port}/v1/chat/completions", data=payload,
@@ -376,6 +404,8 @@ def self_test(binary, model, group, extra_args=(), timeout=180):
                 with _OPENER.open(request, timeout=10) as response:
                     body = json.loads(response.read(_MAX_VERSION_OUTPUT).decode("utf-8"))
                 text = (body.get("choices") or [{}])[0].get("message", {}).get("content", "")
+                if isinstance(text, str):
+                    text = _THINK_RE.sub("", text)
                 if isinstance(text, str) and text.strip():
                     answer = text.strip().rstrip(".").lower()
                     if answer == _SELF_TEST_EXPECTED:

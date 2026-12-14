@@ -171,7 +171,8 @@ def main():
             # capability test that proves the model loads and answers.
             try:
                 print("[k11-run] " + k11_runtime.self_test(
-                    binary, base, group, extra_args=serve_args(layers)),
+                    binary, base, group,
+                    extra_args=serve_args(layers) + model_flags(args.model)),
                     flush=True)
             except k11_runtime.PreflightError as test_exc:
                 stop(str(test_exc))

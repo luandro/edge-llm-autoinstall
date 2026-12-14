@@ -161,15 +161,30 @@ class ModelFile(unittest.TestCase):
         # reject every real model. The aggregate budget bounds the work.
         path = self.root / "big.gguf"
         key = b"tokenizer.ggml.tokens"
-        entry = struct.pack("<I", 8) + struct.pack("<Q", 200000)
-        for _ in range(200000):
-            entry += struct.pack("<Q", 3) + b"tok"
+        entry = (struct.pack("<I", 8) + struct.pack("<Q", 200000)
+                 + (struct.pack("<Q", 3) + b"tok") * 200000)
         header = (b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", 0)
                   + struct.pack("<Q", 1)
                   + struct.pack("<Q", len(key)) + key
                   + struct.pack("<I", 9) + entry)
         path.write_bytes(header)
         self.assertIn("GGUF v3", k11_runtime.check_model_file("bonsai", path))
+
+    def test_empty_string_array_is_charged_for_its_length_prefixes(self):
+        # Each element reads an 8-byte length prefix; the budget must count
+        # those bytes, so a huge array of empty strings hits the limit.
+        path = self.root / "empty-strings.gguf"
+        key = b"a.b"
+        count = 5_000_000
+        entry = (struct.pack("<I", 8) + struct.pack("<Q", count)
+                 + struct.pack("<Q", 0) * count)
+        header = (b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", 0)
+                  + struct.pack("<Q", 1) + struct.pack("<Q", len(key)) + key
+                  + struct.pack("<I", 9) + entry)
+        path.write_bytes(header)
+        with self.assertRaises(k11_runtime.PreflightError) as caught:
+            k11_runtime.check_model_file("bonsai", path)
+        self.assertIn("size budget", str(caught.exception))
 
     def test_nested_array_is_refused(self):
         path = self.root / "nested.gguf"
@@ -209,7 +224,7 @@ class FakeServer(unittest.TestCase):
                 'while (($#)); do\n'
                 '  case "$1" in --port) port="$2"; shift 2 ;; *) shift ;; esac\n'
                 'done\n'
-                'python3 - "$port" <<\'PY\'\n'
+                'python3 - "$port" k11-self-test-marker <<\'PY\'\n'
                 "import json,sys\n"
                 "port=sys.argv[1]\n"
                 "import http.server\n"
@@ -225,9 +240,6 @@ class FakeServer(unittest.TestCase):
                 "        self.send_header('Content-Length',str(len(body)))\n"
                 "        self.end_headers()\n"
                 "        self.wfile.write(body)\n"
-                # A stable argv marker so the orphan test can match this
-                # process alone, never an unrelated http.server.
-                "import sys as _s; _s.argv.append('k11-self-test-marker')\n"
                 "http.server.HTTPServer(('127.0.0.1',int(port)),H).serve_forever()\n"
                 "PY\n"
             )
@@ -268,6 +280,34 @@ class FakeServer(unittest.TestCase):
         with self.assertRaises(k11_runtime.PreflightError) as caught:
             k11_runtime.self_test(str(server), model, "bonsai", timeout=30)
         self.assertIn("exited with 7", str(caught.exception))
+
+    def test_self_test_ignores_a_reasoning_block(self):
+        # A compatible reasoning model may still emit a think block; only the
+        # final answer after it is judged.
+        server = self._server("version: b12000 (abc)", answer="<think>\nhmm\n</think>\nOK")
+        model = self.root / "m.gguf"
+        model.write_bytes(gguf())
+        report = k11_runtime.self_test(str(server), model, "bonsai", timeout=60)
+        self.assertIn("self-test answered", report)
+
+    def test_self_test_kills_a_server_left_by_an_exited_wrapper(self):
+        # The wrapper starts the real server in the background and exits.
+        # The self-test refuses, and must still signal the whole group so the
+        # orphaned listener does not keep its port.
+        server = self.root / "llama-server-forking"
+        server.write_text(
+            "#!/usr/bin/env bash\n"
+            "python3 -c 'import time; time.sleep(120)' k11-orphan-marker &\n"
+            "exit 3\n", encoding="utf-8")
+        server.chmod(0o755)
+        model = self.root / "m.gguf"
+        model.write_bytes(gguf())
+        with self.assertRaises(k11_runtime.PreflightError):
+            k11_runtime.self_test(str(server), model, "bonsai", timeout=30)
+        time.sleep(0.5)
+        result = subprocess.run(["pgrep", "-f", "k11-orphan-marker"],
+                                text=True, capture_output=True)
+        self.assertEqual(result.stdout.strip(), "", "orphaned server survived")
 
     def test_self_test_leaves_no_process_behind(self):
         # The stub is a shell wrapping python, so signalling only the direct

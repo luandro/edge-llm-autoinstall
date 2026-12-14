@@ -8,6 +8,7 @@ read-only verification, licence gating and no writes during --dry-run.
 import hashlib
 import importlib.util
 import io
+import shutil
 import json
 import os
 from pathlib import Path
@@ -96,10 +97,14 @@ class Downloader(unittest.TestCase):
         err = io.StringIO()
         self.last_stderr = err
         code = 0
+        self.last_exit = ""
         with unittest.mock.patch.object(k11_usb_pack, "urlopen", fake_urlopen), \
                 unittest.mock.patch("builtins.input", return_value="y"), \
                 unittest.mock.patch.object(k11_usb_pack.os, "geteuid", return_value=1000), \
                 unittest.mock.patch.object(k11_usb_pack.os, "access", return_value=True), \
+                unittest.mock.patch.object(
+                    k11_usb_pack.shutil, "disk_usage",
+                    return_value=shutil._ntuple_diskusage(1 << 50, 0, 1 << 50)), \
                 unittest.mock.patch.object(sys, "argv", ["k11_usb_pack.py", *argv]), \
                 unittest.mock.patch("sys.stdout", out), \
                 unittest.mock.patch("sys.stderr", err):
@@ -109,6 +114,8 @@ class Downloader(unittest.TestCase):
                 k11_usb_pack.main()
             except SystemExit as exc:
                 code = exc.code if isinstance(exc.code, int) else 1
+                if not isinstance(exc.code, int) and exc.code is not None:
+                    self.last_exit = str(exc.code)
         return code, out.getvalue()
 
     def _argv(self, *extra):
@@ -203,10 +210,11 @@ class Downloader(unittest.TestCase):
         # with the NON-COMMERCIAL refusal.
         code, out = self._run(["--usb", str(self.usb), "--models", "twil",
                                "--yes", "--accept-noncommercial"])
-        self.assertNotIn("NON-COMMERCIAL", out + str(code))
         # The fixture payload is not the real 8 GB model, so the run may stop
-        # later; what matters is that the licence gate was passed.
-        self.assertNotIn("NON-COMMERCIAL", out)
+        # later; what matters is that the licence gate was passed. The exit
+        # message is captured so a licence refusal cannot hide as code 1.
+        self.assertNotIn("NON-COMMERCIAL", out + self.last_exit
+                         + self.last_stderr.getvalue())
 
     def test_resume_uses_a_range_and_verifies_the_whole_file(self):
         # A resumed download must send a Range header and still end with the
