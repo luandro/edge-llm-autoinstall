@@ -14,3 +14,10 @@ twil|harness-hub/TwIL-8B-opencode-GGUF|TwIL-8B-harbor-opencode-lora-F16.gguf|lor
 twil|harness-hub/TwIL-8B-pi|chat_template.jinja|template|webai-noncommercial
 twil|harness-hub/TwIL-8B-hermes|chat_template.jinja|template|webai-noncommercial
 twil|harness-hub/TwIL-8B-opencode|chat_template.jinja|template|webai-noncommercial
+# Experimental (issue #20), opt-in only: never selected by "all". Pinned to the
+# official repo revision observed 2026-12-14: revision|sha256|bytes. A different
+# upstream file fails closed. No llama.cpp build number is published; a runtime
+# without the `nanbeige` architecture refuses to load the file.
+nanbeige-q6|Nanbeige/Nanbeige4.3-3B-GGUF|Nanbeige4.3-3B-Q6_K.gguf|gguf|apache-2.0|fe50591c889c2beeb957f0bc39a9bec23783846f|5d89fb9600b8ffa82a5291f13b5f1f7f6a3ff38d1c6158668621fbbff4bfca1c|3722832480
+nanbeige-q8|Nanbeige/Nanbeige4.3-3B-GGUF|Nanbeige4.3-3B-Q8_0.gguf|gguf|apache-2.0|fe50591c889c2beeb957f0bc39a9bec23783846f|ce7e36fe9782fbe45d960d3dcca0fce46026b7cffdc7c209ddb8b10b75aad097|4434786912
+nanbeige-q4|Nanbeige/Nanbeige4.3-3B-GGUF|Nanbeige4.3-3B-Q4_K_M.gguf|gguf|apache-2.0|fe50591c889c2beeb957f0bc39a9bec23783846f|13e6af49c47760a4f05cb438ca6d0828ff351f937e9f3fd78ae87a54b23c67d8|2793675360

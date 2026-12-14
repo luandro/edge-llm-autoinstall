@@ -24,6 +24,14 @@ for name, adapter_repo, filename in (
     ("super", "harness-hub/Qwen3.8-27B-super-adapter-GGUF", "Qwen3.8-27B-super-adapter-lora-F16.gguf"),
 ):
     MODELS["qwen-" + name] = ("qwen", "ggml-org/Qwen3.8-27B-GGUF", "Qwen3.8-27B-Q4_K_M.gguf", adapter_repo, filename, "")
+# Experimental (issue #20): official Nanbeige4.3-3B GGUF, one entry per quant.
+# Needs a llama.cpp with the `nanbeige` architecture; an older build refuses
+# to load the file rather than emitting garbage, so it is not build-gated.
+for quant, filename in (("q4", "Nanbeige4.3-3B-Q4_K_M.gguf"),
+                        ("q6", "Nanbeige4.3-3B-Q6_K.gguf"),
+                        ("q8", "Nanbeige4.3-3B-Q8_0.gguf")):
+    MODELS["nanbeige-" + quant] = ("nanbeige-" + quant, "Nanbeige/Nanbeige4.3-3B-GGUF",
+                                   filename, "", "", "")
 for harness in ("pi", "hermes", "opencode"):
     MODELS["twil-" + harness] = (
         "twil", "mradermacher/TwIL-8B-GGUF", "TwIL-8B.Q8_0.gguf",
@@ -224,6 +232,12 @@ def model_flags(model):
         return ["--chat-template-kwargs", '{"enable_thinking":false}']
     if model == "bonsai":
         return ["--min-p", "0"]
+    if model.startswith("nanbeige-"):
+        # Publisher's llama-server settings for reasoning/chat. The launcher's
+        # q8_0/q8_0 KV cache is the publisher's broad-compatibility choice for
+        # every quant. Agentic use may raise --temp to 1.0 per the card.
+        return ["--reasoning-format", "deepseek", "--temp", "0.6",
+                "--top-p", "0.95", "--top-k", "20"]
     return []
 
 

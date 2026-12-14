@@ -391,6 +391,19 @@ class LauncherPreflight(unittest.TestCase):
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("could not be determined", run.stderr)
 
+    def test_nanbeige_dry_run_uses_publisher_settings(self):
+        # Experimental Nanbeige entries: their own pack path, loopback :8081,
+        # q8_0 KV and the publisher's reasoning/sampling flags.
+        for quant, name in (("q4", "Q4_K_M"), ("q6", "Q6_K"), ("q8", "Q8_0")):
+            run = self._run("--dry-run", "--model", "nanbeige-" + quant)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn(f"models/nanbeige-{quant}/Nanbeige/Nanbeige4.3-3B-GGUF/"
+                          f"Nanbeige4.3-3B-{name}.gguf", run.stdout)
+            for flag in ("--host 127.0.0.1", "--port 8081", "-ctk q8_0 -ctv q8_0",
+                         "--reasoning-format deepseek", "--temp 0.6",
+                         "--top-p 0.95", "--top-k 20"):
+                self.assertIn(flag, run.stdout)
+
     def test_dry_run_and_preflight_are_rejected_together(self):
         # A dry run that printed "preflight OK" after checking nothing would
         # give a script gating on exit 0 a false pass.

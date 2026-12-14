@@ -365,6 +365,15 @@ def validate_candidates(data, artifacts):
                 datetime.datetime.strptime(observed, "%Y-%m-%d")
             except ValueError:
                 _fail(f"{where}.upstream_snapshot.observed: invalid date {observed!r}")
+            # Optional per-file pin seen upstream (single-file candidates).
+            if "file_sha256" in snap:
+                _require(isinstance(snap["file_sha256"], str)
+                         and HEX64.fullmatch(snap["file_sha256"]),
+                         f"{where}.upstream_snapshot.file_sha256: must be 64 hex chars")
+            if "file_bytes" in snap:
+                fb_ = snap["file_bytes"]
+                _require(isinstance(fb_, int) and not isinstance(fb_, bool) and fb_ > 0,
+                         f"{where}.upstream_snapshot.file_bytes: must be a positive integer")
             size = snap.get("used_storage_bytes")
             _require(isinstance(size, int) and not isinstance(size, bool) and size >= 0,
                      f"{where}.upstream_snapshot.used_storage_bytes: "

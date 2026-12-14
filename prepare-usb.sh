@@ -13,7 +13,7 @@ while (($#)); do
     --include-k11) include_k11=1; shift ;;
     --k11-models) (($# >= 2)) || exit 2; k11_models="$2"; include_k11=1; shift 2 ;;
     --accept-noncommercial) accept_k11_nc=1; shift ;;
-    -h|--help) echo 'Usage: bash prepare-usb.sh [--usb /mounted/usb] [--yes] [--dry-run] [--jobs N] [--include-k11] [--k11-models bonsai,inkling,qwen,twil|all] [--accept-noncommercial]'; exit 0 ;;
+    -h|--help) echo 'Usage: bash prepare-usb.sh [--usb /mounted/usb] [--yes] [--dry-run] [--jobs N] [--include-k11] [--k11-models bonsai,inkling,qwen,twil|all|nanbeige-q4,nanbeige-q6,nanbeige-q8] [--accept-noncommercial]'; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done

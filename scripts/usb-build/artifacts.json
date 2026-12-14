@@ -335,6 +335,78 @@
       "evidence": [],
       "fallback_artifact": "whisper-base",
       "complements": "whisper-small-q5"
+    },
+    {
+      "id": "nanbeige43-3b-q4",
+      "repo": "Nanbeige/Nanbeige4.3-3B-GGUF",
+      "base_repo": "Nanbeige/Nanbeige4.3-3B",
+      "role": "llm",
+      "host": "huggingface",
+      "targets": ["nuc-n95", "k11"],
+      "status": "research-only",
+      "proposed_pack": "optional",
+      "license": {"id": "apache-2.0", "review": "pending", "attribution_required": false},
+      "files": ["Nanbeige4.3-3B-Q4_K_M.gguf"],
+      "revision": null,
+      "sha256": null,
+      "bytes": null,
+      "evidence": [
+        {"kind": "upstream-metadata", "ref": "https://huggingface.co/api/models/Nanbeige/Nanbeige4.3-3B-GGUF/tree/main"},
+        {"kind": "publisher-claim", "ref": "https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF"}
+      ],
+      "fallback_artifact": "qwen35-4b-q4",
+      "complements": "nanbeige43-3b-q6",
+      "upstream_snapshot": {"revision": "fe50591c889c2beeb957f0bc39a9bec23783846f", "observed": "2026-12-14", "lastModified": "2026-12-09T08:27:21Z", "used_storage_bytes": 2793675360, "file_sha256": "13e6af49c47760a4f05cb438ca6d0828ff351f937e9f3fd78ae87a54b23c67d8", "file_bytes": 2793675360},
+      "model_type": "nanbeige",
+      "tracking_issue": "https://github.com/luandro/edge-llm-autoinstall/issues/20"
+    },
+    {
+      "id": "nanbeige43-3b-q6",
+      "repo": "Nanbeige/Nanbeige4.3-3B-GGUF",
+      "base_repo": "Nanbeige/Nanbeige4.3-3B",
+      "role": "llm",
+      "host": "huggingface",
+      "targets": ["nuc-n95", "k11"],
+      "status": "research-only",
+      "proposed_pack": "optional",
+      "license": {"id": "apache-2.0", "review": "pending", "attribution_required": false},
+      "files": ["Nanbeige4.3-3B-Q6_K.gguf"],
+      "revision": null,
+      "sha256": null,
+      "bytes": null,
+      "evidence": [
+        {"kind": "upstream-metadata", "ref": "https://huggingface.co/api/models/Nanbeige/Nanbeige4.3-3B-GGUF/tree/main"},
+        {"kind": "publisher-claim", "ref": "https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF"}
+      ],
+      "fallback_artifact": "qwen35-4b-q4",
+      "complements": "nanbeige43-3b-q8",
+      "upstream_snapshot": {"revision": "fe50591c889c2beeb957f0bc39a9bec23783846f", "observed": "2026-12-14", "lastModified": "2026-12-09T08:27:21Z", "used_storage_bytes": 3722832480, "file_sha256": "5d89fb9600b8ffa82a5291f13b5f1f7f6a3ff38d1c6158668621fbbff4bfca1c", "file_bytes": 3722832480},
+      "model_type": "nanbeige",
+      "tracking_issue": "https://github.com/luandro/edge-llm-autoinstall/issues/20"
+    },
+    {
+      "id": "nanbeige43-3b-q8",
+      "repo": "Nanbeige/Nanbeige4.3-3B-GGUF",
+      "base_repo": "Nanbeige/Nanbeige4.3-3B",
+      "role": "llm",
+      "host": "huggingface",
+      "targets": ["k11"],
+      "status": "research-only",
+      "proposed_pack": "optional",
+      "license": {"id": "apache-2.0", "review": "pending", "attribution_required": false},
+      "files": ["Nanbeige4.3-3B-Q8_0.gguf"],
+      "revision": null,
+      "sha256": null,
+      "bytes": null,
+      "evidence": [
+        {"kind": "upstream-metadata", "ref": "https://huggingface.co/api/models/Nanbeige/Nanbeige4.3-3B-GGUF/tree/main"},
+        {"kind": "publisher-claim", "ref": "https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF"}
+      ],
+      "fallback_artifact": "qwen35-4b-q4",
+      "complements": "nanbeige43-3b-q4",
+      "upstream_snapshot": {"revision": "fe50591c889c2beeb957f0bc39a9bec23783846f", "observed": "2026-12-14", "lastModified": "2026-12-09T08:27:21Z", "used_storage_bytes": 4434786912, "file_sha256": "ce7e36fe9782fbe45d960d3dcca0fce46026b7cffdc7c209ddb8b10b75aad097", "file_bytes": 4434786912},
+      "model_type": "nanbeige",
+      "tracking_issue": "https://github.com/luandro/edge-llm-autoinstall/issues/20"
     }
   ]
 }

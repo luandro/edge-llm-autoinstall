@@ -20,6 +20,8 @@ Updated 2026-11-29. Target: **GMKtec K11, Ryzen 9 8945HS (8C/16T), Radeon 780M (
 
 **Bonsai ternary nuance:** PrismML reports **5.93 GB** for `PTQ1_0` and **~7.67 GB** for stock `Q2_0`. Current USB pack downloads **Q2_0**, because it uses the upstream llama.cpp Vulkan FWHT support; PTQ1_0 and PQ2_0 still require specialized support. Do not silently replace Q2_0 with PTQ1_0.
 
+**Experimental, opt-in:** official Nanbeige4.3-3B GGUF (`nanbeige-q4`, `nanbeige-q6`, `nanbeige-q8`), pinned to an exact revision and SHA256 and never part of `--models all`. See [NANBEIGE_EDGE.md](NANBEIGE_EDGE.md).
+
 ## Laptop: add research models to workshop USB
 
 After the standard [portable USB build](WORKSHOP_USB.md) is prepared, use:

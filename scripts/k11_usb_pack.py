@@ -14,7 +14,13 @@ from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent.parent
 CATALOG = ROOT / "scripts/k11-models.tsv"
-GROUPS = {"bonsai", "inkling", "qwen", "twil"}
+# Experimental groups are never part of "all": they must be named explicitly
+# (issue #20 keeps Nanbeige4.3-3B gated until hardware evidence exists). One
+# group per quantization, so only the selected weights are downloaded;
+# "nanbeige" is shorthand for all three.
+EXPERIMENTAL = {"nanbeige-q4", "nanbeige-q6", "nanbeige-q8"}
+ALIASES = {"nanbeige": EXPERIMENTAL}
+GROUPS = {"bonsai", "inkling", "qwen", "twil"} | EXPERIMENTAL
 BASE = "https://huggingface.co"
 
 
@@ -69,16 +75,33 @@ def manifest():
         if not line or line.startswith("#"):
             continue
         row = line.split("|")
-        if len(row) != 5:
+        # 5 columns, or 8 with a pin: revision|sha256|bytes. A pinned row is
+        # downloaded from that exact revision and must match the recorded
+        # hash and size, so upstream changes fail closed instead of drifting.
+        if len(row) not in (5, 8):
             fail(f"Invalid catalog entry {line}")
-        group, repo, filename, kind, license_name = row
+        group, repo, filename, kind, license_name = row[:5]
+        pin = None
+        if len(row) == 8:
+            revision, sha, size = row[5:]
+            if (not re.fullmatch(r"[0-9a-f]{40}", revision)
+                    or not re.fullmatch(r"[0-9a-f]{64}", sha)
+                    or not re.fullmatch(r"[1-9][0-9]*", size)):
+                fail(f"Invalid pin in catalog entry {line}")
+            pin = (revision, sha, int(size))
         if (group not in GROUPS or
                 not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or
                 not re.fullmatch(r"[A-Za-z0-9_.-]+", filename) or
                 kind not in ("gguf", "lora", "template")):
             fail(f"Invalid/untrusted entry {line}")
-        rows.append(row)
+        rows.append((group, repo, filename, kind, license_name))
+        if pin:
+            PINS[(repo, filename)] = pin
     return rows
+
+
+# (repo, filename) -> (revision, sha256, bytes), filled by manifest().
+PINS = {}
 
 
 def usb_root(path):
@@ -91,8 +114,10 @@ def usb_root(path):
 
 def selection(text):
     if text == "all":
-        return GROUPS
-    names = set(text.split(","))
+        return GROUPS - EXPERIMENTAL
+    names = set()
+    for name in text.split(","):
+        names |= ALIASES.get(name, {name})
     if not names or not names.issubset(GROUPS) or "" in names:
         fail(f"Unknown K11 model selection: {text}")
     return names
@@ -101,7 +126,8 @@ def selection(text):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--usb", help="mounted preparation USB directory (existing kit)")
-    p.add_argument("--models", default="all", help="all or bonsai,inkling,qwen,twil")
+    p.add_argument("--models", default="all", help="all or bonsai,inkling,qwen,twil; experimental, never "
+                   "in all: nanbeige-q4,nanbeige-q6,nanbeige-q8 or nanbeige")
     p.add_argument("--accept-noncommercial", action="store_true", help="acknowledge TwIL-8B license")
     p.add_argument("--yes", action="store_true", help="approved unattended download")
     p.add_argument("--dry-run", action="store_true", help="show selections without download")
@@ -146,11 +172,21 @@ def main():
                 fail(f"Missing pack file or lock: {dest}")
             if digest(dest) != check.read_text().strip():
                 fail(f"SHA256 mismatch: {dest}")
+            pin = PINS.get((repo, filename))
+            if pin and (check.read_text().strip() != pin[1]
+                        or lock.read_text().strip() != pin[0]):
+                fail(f"File does not match the pinned revision/hash: {dest}")
             print(f"Verified: {filename}")
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)
+        pin = PINS.get((repo, filename))
         if lock.is_file():
             revision = lock.read_text().strip()
+            if pin and revision != pin[0]:
+                fail(f"Revision lock {revision} differs from the pinned {pin[0]}: {lock}")
+        elif pin:
+            revision = pin[0]
+            lock.write_text(revision + "\n")
         else:
             revision = get_json(f"{BASE}/api/models/{repo}")["sha"]
             if not re.fullmatch("[a-f0-9]{40}", revision):
@@ -170,6 +206,10 @@ def main():
             fileinfo = files[0]
             expected_bytes = fileinfo.get("size") or fileinfo.get("lfs", {}).get("size") or 0
             expected_hash = fileinfo.get("lfs", {}).get("sha256")
+            if pin:
+                if expected_hash != pin[1] or (expected_bytes and expected_bytes != pin[2]):
+                    fail(f"Upstream metadata for {repo}/{filename} differs from the pin")
+                expected_hash, expected_bytes = pin[1], pin[2]
             if expected_bytes and shutil.disk_usage(pack).free < expected_bytes + 5_000_000_000:
                 fail(f"USB low on free space for {filename}; keep 5 GB headroom")
             tmp = dest.with_name(filename + ".part")
@@ -185,6 +225,8 @@ def main():
             tmp.rename(dest)
             check.write_text(actual_hash + "\n")
         sha = check.read_text().strip()
+        if pin and sha != pin[1]:
+            fail(f"Cached file does not match the pinned SHA256: {dest}")
         recorded[(group, repo, filename)] = "|".join([
             group, repo, revision, filename, sha, str(dest.stat().st_size), license_name
         ])
