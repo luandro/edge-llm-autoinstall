@@ -72,7 +72,9 @@ def make_kit(kit, profile, accel):
     # STT pack: a real zip wheel so the stdlib unzip works + model + runner.
     # Build wheels for the supported pythons AND a range around the host so the
     # fixture is portable across CI images (e.g. cp314) and dev hosts.
-    for py in ("cp310", "cp311", "cp312", "cp313", "cp314", "cp315"):
+    host_py = "cp%d%d" % sys.version_info[:2]
+    pys = {"cp310", "cp311", "cp312", "cp313", "cp314", "cp315", host_py}
+    for py in sorted(pys):
         whl_dir = kit / "packs" / "stt-parakeet" / "wheels" / arch / py
         whl_dir.mkdir(parents=True, exist_ok=True)
         whl = whl_dir / "onnx_asr-0.0.0-py3-none-any.whl"
@@ -85,6 +87,9 @@ def make_kit(kit, profile, accel):
                         "import os\n"
                         "class _M:\n"
                         "    def recognize(self, wav):\n"
+                        "        bad = os.environ.get('FAKE_STT_FAIL_MATCH')\n"
+                        "        if bad and bad in os.path.basename(wav):\n"
+                        "            raise RuntimeError('inference failed')\n"
                         "        log = os.environ.get('FAKE_STT_CHUNKLOG')\n"
                         "        if log:\n"
                         "            import wave\n"
@@ -321,6 +326,29 @@ class LlmRealRunTest(Base):
         self.assertIn("/llama-server\"", router_sh)
         self.assertNotIn("llama-server-vulkan", router_sh)
 
+    def test_cpu_server_from_published_model_bundle(self):
+        # prepare-usb.sh / build-arm64-cross.sh publish the CPU llama-server
+        # inside each model bundle, not at portable/<arch>/llama-server.
+        env = self.env("nuc-16gb", plan=0)
+        arch = subprocess.run(["uname", "-m"], capture_output=True,
+                              text=True).stdout.strip()
+        flat = self.kit / "portable" / arch / "llama-server"
+        bundle = self.kit / "portable" / arch / "llm" / "LFM3-1.7B-Q4_K_M.gguf"
+        (bundle / "llama-server").write_bytes(flat.read_bytes())
+        (bundle / "llama-server").chmod(0o755)
+        flat.unlink()
+        res = self.run_phase(LLM, env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((self.opt / "edge" / "llm" / "llama-server").is_file())
+
+    def test_enable_failure_fails_the_phase(self):
+        env = self.env("nuc-16gb", plan=0, extra_bin={
+            "systemctl": '[[ "$1" == enable ]] && exit 1\nexit 0\n'})
+        res = self.run_phase(LLM, env)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("enable edge-llm.service failed", self.failed.read_text())
+        self.assertFalse((self.state / "08-llm.done").is_file())
+
     def test_g1_fallback_d1(self):
         # D1 with n_ctx below 64000 -> fallback to qwen35-08b-q4, recorded. The
         # restarted fallback comes up healthy (health_after), so the re-check
@@ -433,6 +461,46 @@ class SttTest(Base):
         self.assertLessEqual(max(durs), 28.0, durs)
         self.assertAlmostEqual(sum(durs), 60.0, delta=1.0)
         self.assertTrue((out / "transcript.txt").read_text().strip())
+
+    def test_failed_middle_chunk_fails_the_run(self):
+        # A failed chunk must fail the wrapper; neighbouring chunks' text must
+        # not be published as a successful (incomplete) transcript.
+        env = self.env("nuc-16gb", plan=0)
+        res = self.run_phase(STT, env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        dest = self.opt / "edge" / "stt"
+        long_wav = self.tmp / "long.wav"
+        _write_wav(long_wav, seconds=60)
+        run_env = dict(env)
+        run_env["FAKE_STT_FAIL_MATCH"] = "c0001"
+        out = self.tmp / "out"
+        r = subprocess.run([str(dest / "hermes-stt"), str(long_wav), str(out)],
+                           capture_output=True, text=True, env=run_env)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("failed on c0001", r.stderr)
+        self.assertFalse((out / "transcript.txt").exists())
+
+    def test_missing_sample_fails_closed(self):
+        env = self.env("nuc-16gb", plan=0)
+        (self.kit / "samples" / "sample-pt.wav").unlink()
+        res = self.run_phase(STT, env)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("missing STT smoke sample", self.failed.read_text())
+        self.assertFalse((self.state / "09-stt.done").is_file())
+
+    def test_whisper_from_published_stt_bundle(self):
+        # prepare-usb.sh publishes whisper-cli under portable/<arch>/stt/.
+        env = self.env("nuc-16gb", plan=0)
+        arch = subprocess.run(["uname", "-m"], capture_output=True,
+                              text=True).stdout.strip()
+        flat = self.kit / "portable" / arch / "whisper-cli"
+        (self.kit / "portable" / arch / "stt" / "whisper-cli").write_bytes(flat.read_bytes())
+        (self.kit / "portable" / arch / "stt" / "whisper-cli").chmod(0o755)
+        flat.unlink()
+        env["EDGE_STT_ENGINE"] = "whisper"
+        res = self.run_phase(STT, env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((self.opt / "edge" / "stt" / "whisper-cli").is_file())
 
     def test_whisper_alt_engine(self):
         # The fixture whisper-cli emits a transcript; the wrapper copies it to

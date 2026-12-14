@@ -231,17 +231,33 @@ for id in "${copy_ids[@]}"; do
   usb_copy "$src" "$out" 0644 || fail "$PHASE" "copy failed for $id"
   copied+=("$id")
 done
+# find_kit_server <name>: the kit path of a llama-server binary, or empty.
+# prepare-usb.sh and build-arm64-cross.sh publish the CPU build inside each
+# model bundle (portable/<arch>/llm/<gguf>/llama-server), the layout the
+# rehearsal also loads, so the selected artifacts' bundles are searched after
+# the flat portable/<arch>/ and kit-root layouts.
+find_kit_server() {
+  local name="$1" id rel cand
+  for cand in "$kit/portable/$arch/$name" "$kit/$name"; do
+    [[ -f "$cand" ]] && { printf '%s' "$cand"; return 0; }
+  done
+  [[ "$name" == llama-server ]] || return 0
+  for id in "${copy_ids[@]}"; do
+    rel="$(artifact_kit_path "$id")"
+    cand="$kit/$(dirname -- "$rel")/llama-server"
+    [[ -f "$cand" ]] && { printf '%s' "$cand"; return 0; }
+  done
+  return 0
+}
 # The llama-server binary: Vulkan build for accel==vulkan, else the CPU build.
-src_bin="$kit/portable/$arch/$bin_name"
-[[ -f "$src_bin" ]] || src_bin="$kit/$bin_name"
-[[ -f "$src_bin" ]] || fail "$PHASE" "missing $bin_name in kit"
+src_bin="$(find_kit_server "$bin_name")"
+[[ -n "$src_bin" ]] || fail "$PHASE" "missing $bin_name in kit"
 usb_copy "$src_bin" "$dest/$bin_name" 0755 || fail "$PHASE" "copy failed for $bin_name"
 # On a Vulkan profile with a Tier-2 router, the router runs on the CPU binary
 # while the main LLM owns the iGPU, so the CPU llama-server must also be present.
 if [[ "$accel" == vulkan ]] && (( ${#tier2_ids[@]} )) && [[ -n "${tier2_ids[0]:-}" ]]; then
-  src_cpu="$kit/portable/$arch/llama-server"
-  [[ -f "$src_cpu" ]] || src_cpu="$kit/llama-server"
-  [[ -f "$src_cpu" ]] || fail "$PHASE" "missing CPU llama-server for the Tier-2 router"
+  src_cpu="$(find_kit_server llama-server)"
+  [[ -n "$src_cpu" ]] || fail "$PHASE" "missing CPU llama-server for the Tier-2 router"
   usb_copy "$src_cpu" "$dest/llama-server" 0755 || fail "$PHASE" "copy failed for CPU llama-server"
 fi
 log "copied ${#copied[@]} artifact(s) + $bin_name"
@@ -388,7 +404,10 @@ EOF
 chmod 0755 -- "$edgectl"
 
 systemctl daemon-reload 2>/dev/null || true
-systemctl enable edge-llm.service >/dev/null 2>&1 || true
+# Enabling the primary is required: without the boot link the phase would be
+# recorded done while the service never starts after a reboot.
+systemctl enable edge-llm.service >/dev/null 2>&1 \
+  || fail "$PHASE" "systemctl enable edge-llm.service failed"
 # Alternatives + router stay disabled by default.
 systemctl disable edge-llm@.service edge-router-llm.service >/dev/null 2>&1 || true
 systemctl restart edge-llm.service 2>/dev/null || true
@@ -399,8 +418,9 @@ systemctl restart edge-llm.service 2>/dev/null || true
 # default_generation_settings.n_ctx. n_ctx_train is NEVER used (it is the
 # training cap, not the running context).
 health_n_ctx() {
-  local models mn props
-  models="$(curl -fsS --max-time 5 http://127.0.0.1:8080/v1/models 2>/dev/null || true)"
+  # $1 = per-request time limit in seconds (default 5).
+  local models mn props mt="${1:-5}"
+  models="$(curl -fsS --max-time "$mt" http://127.0.0.1:8080/v1/models 2>/dev/null || true)"
   mn="$(printf '%s' "$models" | python3 -c 'import json,sys
 try:
     d=json.load(sys.stdin)
@@ -409,7 +429,7 @@ try:
 except Exception:
     print(0)' 2>/dev/null || printf 0)"
   [[ "${mn:-0}" -gt 0 ]] && { printf '%s' "$mn"; return 0; }
-  props="$(curl -fsS --max-time 5 http://127.0.0.1:8080/props 2>/dev/null || true)"
+  props="$(curl -fsS --max-time "$mt" http://127.0.0.1:8080/props 2>/dev/null || true)"
   printf '%s' "$props" | python3 -c 'import json,sys
 try:
     d=json.load(sys.stdin)
@@ -421,14 +441,19 @@ except Exception:
 # or EDGE_LLM_HEALTH_TIMEOUT seconds elapse (default 300). Echoes the n_ctx (0 on
 # timeout). A single curl while the model is still loading would be refused and
 # read as 0, causing a false G1 fallback / fail, so we must wait for readiness.
+# The timeout is an elapsed-time deadline (SECONDS), so time spent inside the
+# HTTP probes counts; each request is capped to the remaining budget.
 wait_n_ctx() {
-  local timeout="${EDGE_LLM_HEALTH_TIMEOUT:-300}" waited=0 n
+  local timeout="${EDGE_LLM_HEALTH_TIMEOUT:-300}" deadline left n
+  deadline=$((SECONDS + timeout))
   while :; do
-    n="$(health_n_ctx || printf 0)"
+    left=$((deadline - SECONDS))
+    (( left > 5 )) && left=5
+    (( left < 1 )) && left=1
+    n="$(health_n_ctx "$left" || printf 0)"
     [[ "${n:-0}" -gt 0 ]] && { printf '%s' "$n"; return 0; }
-    (( waited >= timeout )) && { printf 0; return 0; }
+    (( SECONDS >= deadline )) && { printf 0; return 0; }
     sleep 1
-    waited=$((waited + 1))
   done
 }
 log "health check: GET /v1/models (n_ctx >= 64000, polling up to ${EDGE_LLM_HEALTH_TIMEOUT:-300}s)"

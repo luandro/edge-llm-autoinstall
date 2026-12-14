@@ -124,7 +124,12 @@ non-standalone adapter dependencies, e.g. `lfm3-hermes-lora-f16` needs
 `llama-server-vulkan` when `accel==vulkan`; the CPU `llama-server` is copied
 too on a Vulkan profile so the Tier-2 router can run on it) from
 `EDGE_SETUP_KIT_ROOT` into `/opt/edge/llm/` via the P2 `usb_copy` helper, after
-a free-space check that also counts the `tier2_llm` router GGUF (D2/D3).
+a free-space check that also counts the `tier2_llm` router GGUF (D2/D3). The
+binary is looked up at `portable/<arch>/<name>`, then the kit root, then (CPU
+build only) inside the selected artifacts' model bundles
+(`portable/<arch>/llm/<gguf>/llama-server`), which is where `prepare-usb.sh` and
+`build-arm64-cross.sh` publish it. A failed `systemctl enable` of the primary
+fails the phase rather than recording it done.
 
 It renders one `<id>.args` per primary+alt (context 65536, 4 threads, ubatch
 128; Vulkan adds `-ngl 99 -fa on -ctk/-ctv q8_0`; the LFM3 base+LoRA runs
@@ -142,7 +147,8 @@ router never competes with the main LLM for the iGPU.
 The G1 health check reads REAL `n_ctx` from `GET /v1/models`
 (`data[0].n_ctx`, else `data[0].meta.n_ctx` where llama-server nests the live
 value, else `/props` `default_generation_settings.n_ctx`; `n_ctx_train` is
-never used) and POLLS up to 300 s (`EDGE_LLM_HEALTH_TIMEOUT`) until the server
+never used) and POLLS up to 300 s of wall-clock time (`EDGE_LLM_HEALTH_TIMEOUT`,
+HTTP time included) until the server
 is ready instead of a single curl that would be refused while the model loads.
 Below 64000 it falls back to the D1 decision (primary becomes `qwen35-08b-q4`,
 the fallback is recorded in state) on `pi5-4gb` and RE-CHECKS the fallback,
@@ -154,12 +160,15 @@ installs a RUNNER `/opt/edge/stt/transcribe_installed.py` that loads from
 `$dest/venv` + `$dest/model` (never the kit, never re-verifies/re-unzips) and
 prints ONLY the transcript, and the `/opt/edge/stt/hermes-stt` wrapper
 (ffmpeg -> 16 kHz mono WAV -> <=28 s energy-based chunks -> installed runner
-per chunk -> `<output_dir>/transcript.txt`, fail-closed on empty; any stray
+per chunk -> `<output_dir>/transcript.txt`, fail-closed on empty and on ANY
+failed chunk, publishing the transcript only after every chunk succeeds; any stray
 "Verified N pack files." line is filtered so the empty check still fires). The
 chunker uses the stdlib `wave` module + manual RMS framing (NOT `audioop`, which
 was removed in Python 3.13 while the kit ships cp313 wheels). The `whisper-cli`
-+ `ggml-base.bin` alt (`EDGE_STT_ENGINE=whisper`) is installed too. A smoke test
-on the kit's `samples/sample-pt.wav` must produce a nonempty transcript.
++ `ggml-base.bin` alt (`EDGE_STT_ENGINE=whisper`) is installed too, from the
+published STT bundle (`portable/<arch>/stt/whisper-cli`). A smoke test on the
+kit's `samples/sample-pt.wav` must produce a nonempty transcript; a missing
+sample fails the phase.
 
 Deferred to P5/physical (target-only): the real portable Vulkan `llama-server`
 build, the real operator-provided Parakeet pack + model, and the actual G1 64K

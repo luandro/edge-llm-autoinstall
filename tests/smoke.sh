@@ -324,12 +324,14 @@ grep -Fq 'PLAN would unzip' <<<"$p3_stt_plan" || { echo 'FAIL: 09 --plan unzip';
 # A --plan run must leave ZERO state/log/FAILED behind for both phases.
 [[ -z "$(find "$p3_tmp/state" -type f 2>/dev/null)" ]] || { echo 'FAIL: P3 --plan wrote state'; exit 1; }
 [[ ! -e "$p3_tmp/FAILED" ]] || { echo 'FAIL: P3 --plan wrote FAILED'; exit 1; }
-# A negative: 08 with no kit root fails closed (nonzero).
-if EDGE_SETUP_PLAN=0 EDGE_SETUP_PROFILE=nuc-16gb \
-   EDGE_SETUP_SYSROOT="$p3_root" EDGE_SETUP_KIT_ROOT="" \
+# A negative: 08 with an explicit missing kit root fails closed on the kit
+# check itself (an empty value would fall back to the repo root in lib.sh).
+p3_neg_rc=0
+p3_neg="$(EDGE_SETUP_PLAN=0 EDGE_SETUP_PROFILE=nuc-16gb \
+   EDGE_SETUP_SYSROOT="$p3_root" EDGE_SETUP_KIT_ROOT="$p3_tmp/no-such-kit" \
    EDGE_SETUP_STATE_DIR="$p3_tmp/state2" EDGE_SETUP_LOG_DIR="$p3_tmp/log2" \
    EDGE_SETUP_FAILED_FILE="$p3_tmp/FAILED2" EDGE_SETUP_PROFILES_JSON="$PWD/scripts/usb-build/device-profiles.json" \
-   bash scripts/edge-setup/08-llm.sh >/dev/null 2>&1; then
-  echo 'FAIL: 08 real run without a kit should fail closed'; exit 1
-fi
+   bash scripts/edge-setup/08-llm.sh 2>&1)" || p3_neg_rc=$?
+(( p3_neg_rc != 0 )) || { echo 'FAIL: 08 real run without a kit should fail closed'; exit 1; }
+grep -Fq 'kit root not set or missing' <<<"$p3_neg" || { echo 'FAIL: 08 missing-kit refusal message'; printf '%s\n' "$p3_neg"; exit 1; }
 echo 'PASS: edge-setup 08/09 --plan fixtures and negative'

@@ -122,7 +122,10 @@ PYEOF
 chmod 0755 -- "$dest/transcribe_installed.py"
 
 # Whisper alt engine: whisper-cli + ggml-base.bin.
-whisper_src="$kit/portable/$arch/whisper-cli"
+# prepare-usb.sh and build-arm64-cross.sh publish it in the STT bundle
+# (portable/<arch>/stt/whisper-cli); the flat layouts are kept as fallbacks.
+whisper_src="$kit/portable/$arch/stt/whisper-cli"
+[[ -f "$whisper_src" ]] || whisper_src="$kit/portable/$arch/whisper-cli"
 [[ -f "$whisper_src" ]] || whisper_src="$kit/whisper-cli"
 if [[ -f "$whisper_src" ]]; then
   usb_copy "$whisper_src" "$dest/whisper-cli" 0755 || fail "$PHASE" "whisper-cli copy failed"
@@ -153,7 +156,8 @@ chunk_dir="\$tmp/chunks"
 mkdir -p -- "\$chunk_dir"
 # Split into <=${chunk_s}s chunks on energy-based silence. audioop was removed in
 # Python 3.13 (the kit ships cp313 wheels), so compute RMS manually from the
-# 16-bit PCM frames with the stdlib `array` module (no audioop, host-Python safe).
+# 16-bit PCM frames with the stdlib array module (no audioop, host-Python safe).
+# (No backticks in this block: the outer heredoc is unquoted and would run them.)
 python3 - "\$wav" "\$chunk_dir" ${chunk_s} <<'PYEOF'
 import sys, wave, contextlib, array
 wav, outdir, chunk_s = sys.argv[1], sys.argv[2], int(sys.argv[3])
@@ -161,7 +165,7 @@ with contextlib.closing(wave.open(wav, "rb")) as w:
     rate = w.getframerate(); n = w.getnframes(); ch = w.getnchannels(); sw = w.getsampwidth()
     raw = w.readframes(n)
 maxf = int(rate * chunk_s)
-frame = ch * sw  # bytes per frame; `a`,`b`,`p`,`win` are FRAME indices
+frame = ch * sw  # bytes per frame; a, b, p and win are FRAME indices
 
 def rms(p, win):
     # RMS over the frames [p, p+win); 16-bit samples via array (no audioop).
@@ -200,35 +204,48 @@ for (a, b) in cuts:
     idx += 1
 print(idx)
 PYEOF
+# Every chunk must transcribe successfully: a failed chunk fails the whole run
+# instead of publishing a transcript with a silent gap. A chunk that succeeds
+# with empty text (silence) is fine; only the total must be nonempty.
 text=""
-if [[ "\$engine" == whisper ]]; then
-  for c in "\$chunk_dir"/*.wav; do
-    [[ -f "\$c" ]] || continue
-    seg="\$("$dest/whisper-cli" -m "$dest/ggml-base.bin" -f "\$c" -l pt -nt 2>/dev/null || true)"
-    text="\$text \$seg"
-  done
-else
-  for c in "\$chunk_dir"/*.wav; do
-    [[ -f "\$c" ]] || continue
+for c in "\$chunk_dir"/*.wav; do
+  [[ -f "\$c" ]] || continue
+  if [[ "\$engine" == whisper ]]; then
+    if ! seg="\$("$dest/whisper-cli" -m "$dest/ggml-base.bin" -f "\$c" -l pt -nt 2>"\$tmp/err")"; then
+      echo "hermes-stt: whisper failed on \$(basename -- "\$c")" >&2
+      cat -- "\$tmp/err" >&2 || true
+      exit 1
+    fi
+  else
     # Installed runner (loads $dest/venv + $dest/model, prints ONLY the
-    # transcript). Filter any stray "Verified N pack files." line so the
-    # empty-transcript check below still fails closed.
-    seg="\$(PYTHONPATH=$dest/venv python3 "$dest/transcribe_installed.py" "\$c" 2>/dev/null | grep -v -E '^Verified [0-9]+ pack files?\\.?\$' || true)"
-    text="\$text \$seg"
-  done
-fi
-printf '%s' "\$text" | sed 's/^ *//' >"\$out/transcript.txt"
-# Fail closed on an empty transcript.
-if [[ ! -s "\$out/transcript.txt" ]]; then
+    # transcript).
+    if ! seg="\$(PYTHONPATH=$dest/venv python3 "$dest/transcribe_installed.py" "\$c" 2>"\$tmp/err")"; then
+      echo "hermes-stt: parakeet failed on \$(basename -- "\$c")" >&2
+      cat -- "\$tmp/err" >&2 || true
+      exit 1
+    fi
+    # Filter any stray "Verified N pack files." line so the empty-transcript
+    # check below still fails closed.
+    seg="\$(printf '%s\\n' "\$seg" | grep -v -E '^Verified [0-9]+ pack files?\\.?\$' || true)"
+  fi
+  text="\$text \$seg"
+done
+printf '%s' "\$text" | sed 's/^ *//' >"\$tmp/transcript.txt"
+# Fail closed on an empty transcript; publish only a complete, nonempty one.
+if [[ -z "\$(tr -d '[:space:]' <"\$tmp/transcript.txt")" ]]; then
   echo "hermes-stt: empty transcript" >&2
   exit 1
 fi
+mv -f -- "\$tmp/transcript.txt" "\$out/transcript.txt"
 EOF
 chmod 0755 -- "$dest/hermes-stt"
 
 # --- Smoke test on the kit's sample.
 sample="$kit/samples/sample-pt.wav"
-if [[ -f "$sample" ]]; then
+# The sample is required: completing without it would certify an untested
+# install, and later unchanged runs would skip the phase.
+[[ -f "$sample" ]] || fail "$PHASE" "missing STT smoke sample: $sample"
+{
   smoke_out="$(mktemp -d "${TMPDIR:-/tmp}/stt-smoke.XXXXXX")"
   if ! "$dest/hermes-stt" "$sample" "$smoke_out"; then
     rm -rf -- "$smoke_out"
@@ -240,9 +257,7 @@ if [[ -f "$sample" ]]; then
   fi
   log "STT smoke test transcript: $(head -c 120 "$smoke_out/transcript.txt")"
   rm -rf -- "$smoke_out"
-else
-  log "no sample at $sample; skipping smoke test"
-fi
+}
 
 mark_done "$PHASE" "$hash" "profile=$profile" "chunk_s=$chunk_s" "engine=parakeet+whisper"
 log "done $PHASE"
