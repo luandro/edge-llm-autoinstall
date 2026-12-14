@@ -54,6 +54,25 @@ python3 scripts/serve_k11_pack.py --usb /media/$USER/WORKSHOP --model nanbeige-q
 `nanbeige` selects all three quants. The server binds `127.0.0.1:8081` and
 never touches `:8080` or systemd.
 
+## NUC (x86_64, 16 GB, CPU only)
+
+The same pack and launcher work on any Linux x86_64 machine, so the NUC uses
+them unchanged: pack `nanbeige-q4` (and `nanbeige-q6` for the quality
+comparison) on the laptop, then on the NUC run the CPU backend with threads
+matched to the CPU (i5-7260U: 2 cores / 4 threads):
+
+```bash
+python3 scripts/serve_k11_pack.py --usb /media/$USER/WORKSHOP --model nanbeige-q4 \
+  --backend cpu --threads 4 --context 8192 --preflight
+python3 scripts/serve_k11_pack.py --usb /media/$USER/WORKSHOP --model nanbeige-q4 \
+  --backend cpu --threads 4 --context 8192
+```
+
+Also measure `--threads 2`. The files sit under `extras/k11/` on the USB only
+because that is the existing optional-pack location. Nanbeige is not added to
+the NUC's `nuc-16gb` edge-setup profile: that would change its default install,
+which #20 rules out until the NUC measurements pass.
+
 ## Proposed test matrix (NOT RUN)
 
 | Device | Weights | Context / backend | Role |

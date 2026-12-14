@@ -75,6 +75,8 @@ def main():
     p.add_argument("--server", help="existing llama-server executable, preferably Vulkan/RADV")
     p.add_argument("--backend", choices=["auto", "vulkan", "cpu"], default="auto")
     p.add_argument("--gpu-layers", type=int, default=99)
+    p.add_argument("--threads", type=int, default=8,
+                   help="CPU threads (8 for the K11; 2 or 4 on a 2-core NUC)")
     p.add_argument("--context", type=int, default=8192)
     p.add_argument("--port", type=int, default=8081)
     p.add_argument("--dry-run", action="store_true")
@@ -93,6 +95,8 @@ def main():
         stop("--dry-run cannot be combined with --preflight or --self-test")
     if args.preflight and args.self_test:
         stop("--preflight and --self-test are separate checks; use one")
+    if not 1 <= args.threads <= 64:
+        stop("--threads must be 1..64")
     if args.context < 512 or args.context > 65536 or args.gpu_layers < 0 or not 1024 < args.port <= 65535:
         stop("Context 512..65536, nonnegative GPU layers, port 1025..65535 required")
     if args.model.startswith("twil-") and not args.accept_noncommercial:
@@ -200,7 +204,7 @@ def main():
         if needed and sizes and max(sizes) < needed * (1024**3):
             stop(f"Full offload needs ~{needed} GiB GPU-addressable GTT. Use --gpu-layers 16 or --backend cpu, without kernel tuning.")
     cmd = [binary, "-m", str(base), "--alias", args.model, "--host", "127.0.0.1",
-           "--port", str(args.port), "--jinja", "-t", "8", "-c", str(args.context),
+           "--port", str(args.port), "--jinja", "-t", str(args.threads), "-c", str(args.context),
            "-np", "1", "-ub", "256", "-ngl", str(layers),
            "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"]
     if adapter:

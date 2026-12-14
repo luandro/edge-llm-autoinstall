@@ -404,6 +404,17 @@ class LauncherPreflight(unittest.TestCase):
                          "--top-p 0.95", "--top-k 20"):
                 self.assertIn(flag, run.stdout)
 
+    def test_nanbeige_cpu_launch_for_a_nuc(self):
+        # Any Linux x86_64 box can run the pack: a 2-core NUC uses the CPU
+        # backend (no GPU layers) and fewer threads.
+        run = self._run("--dry-run", "--model", "nanbeige-q4", "--backend", "cpu",
+                        "--threads", "4", "--context", "8192")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("-t 4 ", run.stdout)
+        self.assertIn("-ngl 0 ", run.stdout)
+        bad = self._run("--dry-run", "--model", "nanbeige-q4", "--threads", "0")
+        self.assertNotEqual(bad.returncode, 0)
+
     def test_dry_run_and_preflight_are_rejected_together(self):
         # A dry run that printed "preflight OK" after checking nothing would
         # give a script gating on exit 0 a false pass.
