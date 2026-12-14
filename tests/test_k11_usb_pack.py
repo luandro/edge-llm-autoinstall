@@ -43,12 +43,44 @@ class _Response(io.BytesIO):
 class Catalog(unittest.TestCase):
     def test_catalog_parses_and_has_the_expected_counts(self):
         rows = k11_usb_pack.manifest()
-        self.assertEqual(len(rows), 15)
+        self.assertEqual(len(rows), 18)
         groups = {row[0] for row in rows}
-        self.assertEqual(groups, {"bonsai", "inkling", "qwen", "twil"})
+        self.assertEqual(groups, {"bonsai", "inkling", "qwen", "twil",
+                                  "nanbeige-q4", "nanbeige-q6", "nanbeige-q8"})
+
+    def test_nanbeige_rows_are_pinned_and_match_the_manifest(self):
+        # Every experimental row carries a pin, and it agrees with the
+        # research candidate recorded in scripts/usb-build/artifacts.json.
+        rows = k11_usb_pack.manifest()
+        cands = {c["files"][0]: c for c in json.loads(
+            (REPO / "scripts/usb-build/artifacts.json").read_text())["candidates"]
+            if c["id"].startswith("nanbeige43-3b-")}
+        nan_rows = [r for r in rows if r[0].startswith("nanbeige-")]
+        self.assertEqual(len(nan_rows), 3)
+        for group, repo, filename, kind, lic in nan_rows:
+            revision, sha, size = k11_usb_pack.PINS[(repo, filename)]
+            snap = cands[filename]["upstream_snapshot"]
+            self.assertEqual((revision, sha, size),
+                             (snap["revision"], snap["file_sha256"], snap["file_bytes"]))
+            self.assertEqual(lic, "apache-2.0")
+
+    def test_invalid_pin_is_rejected(self):
+        bad = Path(tempfile.mkdtemp()) / "k11.tsv"
+        self.addCleanup(shutil.rmtree, bad.parent)
+        bad.write_text("nanbeige-q6|Nanbeige/Nanbeige4.3-3B-GGUF|x.gguf|gguf|apache-2.0"
+                       "|notahash|" + "0" * 64 + "|12\n", encoding="utf-8")
+        with unittest.mock.patch.object(k11_usb_pack, "CATALOG", bad):
+            with self.assertRaises(SystemExit) as caught:
+                k11_usb_pack.manifest()
+        self.assertIn("Invalid pin", str(caught.exception))
+
+    def test_experimental_groups_are_never_in_all(self):
+        self.assertEqual(k11_usb_pack.selection("all"),
+                         {"bonsai", "inkling", "qwen", "twil"})
+        self.assertEqual(k11_usb_pack.selection("nanbeige"), k11_usb_pack.EXPERIMENTAL)
+        self.assertEqual(k11_usb_pack.selection("nanbeige-q6"), {"nanbeige-q6"})
 
     def test_selection_rejects_unknown_groups(self):
-        self.assertEqual(k11_usb_pack.selection("all"), k11_usb_pack.GROUPS)
         self.assertEqual(k11_usb_pack.selection("bonsai,qwen"), {"bonsai", "qwen"})
         with self.assertRaises(SystemExit):
             k11_usb_pack.selection("nope")
@@ -191,6 +223,33 @@ class Downloader(unittest.TestCase):
         code, out = self._run(["--usb", str(self.usb), "--models", "bonsai",
                                "--verify-only"])
         self.assertNotEqual(code, 0, out)
+
+    def _pin(self, sha=None, size=None, revision=REVISION):
+        key = ("prism-ml/Ternary-Bonsai-2.5-27B-GGUF", "Ternary-Bonsai-2.5-27B-Q2_0.gguf")
+        return unittest.mock.patch.dict(k11_usb_pack.PINS, {key: (
+            revision, sha or self.digest, len(GGUF) if size is None else size)})
+
+    def test_pinned_download_succeeds_when_upstream_matches(self):
+        with self._pin():
+            code, out = self._run(self._argv())
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.dest.read_bytes(), GGUF)
+
+    def test_pinned_download_fails_closed_when_upstream_differs(self):
+        with self._pin(sha="b" * 64):
+            code, out = self._run(self._argv())
+        self.assertNotEqual(code, 0)
+        self.assertIn("differs from the pin", self.last_exit)
+        self.assertFalse(self.dest.exists())
+
+    def test_verify_only_fails_when_file_differs_from_pin(self):
+        code, out = self._run(self._argv())
+        self.assertEqual(code, 0, out)
+        with self._pin(sha="b" * 64):
+            code, out = self._run(["--usb", str(self.usb), "--models", "bonsai",
+                                   "--verify-only"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("pinned", self.last_exit)
 
     def test_twil_requires_acknowledgement(self):
         # Without --accept-noncommercial the run must stop before any download,

@@ -24,6 +24,14 @@ for name, adapter_repo, filename in (
     ("super", "harness-hub/Qwen3.8-27B-super-adapter-GGUF", "Qwen3.8-27B-super-adapter-lora-F16.gguf"),
 ):
     MODELS["qwen-" + name] = ("qwen", "ggml-org/Qwen3.8-27B-GGUF", "Qwen3.8-27B-Q4_K_M.gguf", adapter_repo, filename, "")
+# Experimental (issue #20): official Nanbeige4.3-3B GGUF, one entry per quant.
+# Needs a llama.cpp with the `nanbeige` architecture; an older build refuses
+# to load the file rather than emitting garbage, so it is not build-gated.
+for quant, filename in (("q4", "Nanbeige4.3-3B-Q4_K_M.gguf"),
+                        ("q6", "Nanbeige4.3-3B-Q6_K.gguf"),
+                        ("q8", "Nanbeige4.3-3B-Q8_0.gguf")):
+    MODELS["nanbeige-" + quant] = ("nanbeige-" + quant, "Nanbeige/Nanbeige4.3-3B-GGUF",
+                                   filename, "", "", "")
 for harness in ("pi", "hermes", "opencode"):
     MODELS["twil-" + harness] = (
         "twil", "mradermacher/TwIL-8B-GGUF", "TwIL-8B.Q8_0.gguf",
@@ -67,6 +75,8 @@ def main():
     p.add_argument("--server", help="existing llama-server executable, preferably Vulkan/RADV")
     p.add_argument("--backend", choices=["auto", "vulkan", "cpu"], default="auto")
     p.add_argument("--gpu-layers", type=int, default=99)
+    p.add_argument("--threads", type=int, default=8,
+                   help="CPU threads (8 for the K11; 2 or 4 on a 2-core NUC)")
     p.add_argument("--context", type=int, default=8192)
     p.add_argument("--port", type=int, default=8081)
     p.add_argument("--dry-run", action="store_true")
@@ -85,6 +95,8 @@ def main():
         stop("--dry-run cannot be combined with --preflight or --self-test")
     if args.preflight and args.self_test:
         stop("--preflight and --self-test are separate checks; use one")
+    if not 1 <= args.threads <= 64:
+        stop("--threads must be 1..64")
     if args.context < 512 or args.context > 65536 or args.gpu_layers < 0 or not 1024 < args.port <= 65535:
         stop("Context 512..65536, nonnegative GPU layers, port 1025..65535 required")
     if args.model.startswith("twil-") and not args.accept_noncommercial:
@@ -169,15 +181,15 @@ def main():
                 stop(str(exc))
             # The version could not be proven: fall back to an isolated
             # capability test that proves the model loads and answers.
-            try:
-                print("[k11-run] " + k11_runtime.self_test(
-                    binary, base, group,
-                    extra_args=serve_args(layers) + model_flags(args.model)),
-                    flush=True)
-            except k11_runtime.PreflightError as test_exc:
-                stop(str(test_exc))
+            run_self_test(binary, base, group, layers, args.model)
         else:
-            if args.self_test:
+            if args.self_test and (build is None
+                                   or group not in k11_runtime.MIN_LLAMA_BUILD):
+                # An ungated group has no build to prove: a version number says
+                # nothing about architecture support (Nanbeige), so a requested
+                # self-test always runs the known-answer check.
+                run_self_test(binary, base, group, layers, args.model)
+            elif args.self_test:
                 # Say so rather than silently ignoring the flag.
                 print("[k11-run] --self-test not needed: the version is proven",
                       flush=True)
@@ -192,7 +204,7 @@ def main():
         if needed and sizes and max(sizes) < needed * (1024**3):
             stop(f"Full offload needs ~{needed} GiB GPU-addressable GTT. Use --gpu-layers 16 or --backend cpu, without kernel tuning.")
     cmd = [binary, "-m", str(base), "--alias", args.model, "--host", "127.0.0.1",
-           "--port", str(args.port), "--jinja", "-t", "8", "-c", str(args.context),
+           "--port", str(args.port), "--jinja", "-t", str(args.threads), "-c", str(args.context),
            "-np", "1", "-ub", "256", "-ngl", str(layers),
            "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"]
     if adapter:
@@ -224,7 +236,23 @@ def model_flags(model):
         return ["--chat-template-kwargs", '{"enable_thinking":false}']
     if model == "bonsai":
         return ["--min-p", "0"]
+    if model.startswith("nanbeige-"):
+        # Publisher's llama-server settings for reasoning/chat. The launcher's
+        # q8_0/q8_0 KV cache is the publisher's broad-compatibility choice for
+        # every quant. Agentic use may raise --temp to 1.0 per the card.
+        return ["--reasoning-format", "deepseek", "--temp", "0.6",
+                "--top-p", "0.95", "--top-k", "20"]
     return []
+
+
+def run_self_test(binary, base, group, layers, model):
+    """Run the isolated known-answer self-test, or stop on failure."""
+    try:
+        print("[k11-run] " + k11_runtime.self_test(
+            binary, base, group,
+            extra_args=serve_args(layers) + model_flags(model)), flush=True)
+    except k11_runtime.PreflightError as exc:
+        stop(str(exc))
 
 
 def serve_args(layers):

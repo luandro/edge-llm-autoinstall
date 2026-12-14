@@ -1771,7 +1771,7 @@ class TestCandidates(unittest.TestCase):
 
     def test_calneymgp_entry_is_exact(self):
         cands = usb_manifest.candidates(self.data)
-        self.assertEqual(len(cands), 9)
+        self.assertEqual(len(cands), 12)
         cal = next(c for c in cands
                    if c["id"] == "parakeet-tdt-ptbr-tagarela-int8-calneymgp")
         self.assertEqual(
@@ -1811,7 +1811,7 @@ class TestCandidates(unittest.TestCase):
 
     def test_thirty_s_entry_is_exact(self):
         cands = usb_manifest.candidates(self.data)
-        self.assertEqual(len(cands), 9)
+        self.assertEqual(len(cands), 12)
         thirty = next(c for c in cands
                       if c["id"] == "parakeet-tdt-ptbr-30s-int8")
         self.assertEqual(
@@ -1888,9 +1888,9 @@ class TestCandidates(unittest.TestCase):
         # is byte-identical with and without candidates; only the trailing
         # section differs (9 candidates vs 0).
         self.assertEqual(lines_a[:idx_a], lines_b[:idx_b])
-        self.assertEqual(lines_a[idx_a + 1], "  9 candidates")
+        self.assertEqual(lines_a[idx_a + 1], "  12 candidates")
         self.assertEqual(lines_b[idx_b + 1], "  0 candidates")
-        self.assertEqual(len(lines_a), idx_a + 2 + 9)
+        self.assertEqual(len(lines_a), idx_a + 2 + 12)
 
     def test_verify_kit_exit_zero_with_no_candidate_missing(self):
         code, out, err = run_cli("verify-kit", str(self.kit), "--manifest",

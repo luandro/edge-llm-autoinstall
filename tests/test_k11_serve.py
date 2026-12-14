@@ -391,6 +391,52 @@ class LauncherPreflight(unittest.TestCase):
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("could not be determined", run.stderr)
 
+    def test_nanbeige_dry_run_uses_publisher_settings(self):
+        # Experimental Nanbeige entries: their own pack path, loopback :8081,
+        # q8_0 KV and the publisher's reasoning/sampling flags.
+        for quant, name in (("q4", "Q4_K_M"), ("q6", "Q6_K"), ("q8", "Q8_0")):
+            run = self._run("--dry-run", "--model", "nanbeige-" + quant)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn(f"models/nanbeige-{quant}/Nanbeige/Nanbeige4.3-3B-GGUF/"
+                          f"Nanbeige4.3-3B-{name}.gguf", run.stdout)
+            for flag in ("--host 127.0.0.1", "--port 8081", "-ctk q8_0 -ctv q8_0",
+                         "--reasoning-format deepseek", "--temp 0.6",
+                         "--top-p 0.95", "--top-k 20"):
+                self.assertIn(flag, run.stdout)
+
+    def test_self_test_runs_for_an_ungated_model(self):
+        # Nanbeige has no minimum build, so a version number proves nothing
+        # about architecture support: --self-test must run the known-answer
+        # check instead of reporting "version proven" and launching.
+        model = (self.usb / "extras/k11/models/nanbeige-q4/Nanbeige"
+                 / "Nanbeige4.3-3B-GGUF" / "Nanbeige4.3-3B-Q4_K_M.gguf")
+        model.parent.mkdir(parents=True)
+        model.write_bytes(gguf())
+        import hashlib
+        model.with_name(model.name + ".sha256").write_text(
+            hashlib.sha256(model.read_bytes()).hexdigest() + "\n", encoding="utf-8")
+        server = self.root / "llama-server-cannot-load"
+        server.write_text("#!/usr/bin/env bash\n"
+                          "[[ \"$1\" == --version ]] && { echo 'version: b12000 (x)'; exit 0; }\n"
+                          "exit 7\n", encoding="utf-8")
+        server.chmod(0o755)
+        run = self._run("--usb", str(self.usb), "--model", "nanbeige-q4",
+                        "--server", str(server), "--backend", "cpu", "--self-test")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("during the self-test", run.stderr + run.stdout)
+        self.assertNotIn("not needed", run.stdout)
+
+    def test_nanbeige_cpu_launch_for_a_nuc(self):
+        # Any Linux x86_64 box can run the pack: a 2-core NUC uses the CPU
+        # backend (no GPU layers) and fewer threads.
+        run = self._run("--dry-run", "--model", "nanbeige-q4", "--backend", "cpu",
+                        "--threads", "4", "--context", "8192")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("-t 4 ", run.stdout)
+        self.assertIn("-ngl 0 ", run.stdout)
+        bad = self._run("--dry-run", "--model", "nanbeige-q4", "--threads", "0")
+        self.assertNotEqual(bad.returncode, 0)
+
     def test_dry_run_and_preflight_are_rejected_together(self):
         # A dry run that printed "preflight OK" after checking nothing would
         # give a script gating on exit 0 a false pass.
