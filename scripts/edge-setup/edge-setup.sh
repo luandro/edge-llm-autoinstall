@@ -98,6 +98,8 @@ PHASES=(
   05-time.sh
   06-network.sh
   07-users.sh
+  08-llm.sh
+  09-stt.sh
   12-services.sh
 )
 
