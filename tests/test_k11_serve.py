@@ -404,6 +404,28 @@ class LauncherPreflight(unittest.TestCase):
                          "--top-p 0.95", "--top-k 20"):
                 self.assertIn(flag, run.stdout)
 
+    def test_self_test_runs_for_an_ungated_model(self):
+        # Nanbeige has no minimum build, so a version number proves nothing
+        # about architecture support: --self-test must run the known-answer
+        # check instead of reporting "version proven" and launching.
+        model = (self.usb / "extras/k11/models/nanbeige-q4/Nanbeige"
+                 / "Nanbeige4.3-3B-GGUF" / "Nanbeige4.3-3B-Q4_K_M.gguf")
+        model.parent.mkdir(parents=True)
+        model.write_bytes(gguf())
+        import hashlib
+        model.with_name(model.name + ".sha256").write_text(
+            hashlib.sha256(model.read_bytes()).hexdigest() + "\n", encoding="utf-8")
+        server = self.root / "llama-server-cannot-load"
+        server.write_text("#!/usr/bin/env bash\n"
+                          "[[ \"$1\" == --version ]] && { echo 'version: b12000 (x)'; exit 0; }\n"
+                          "exit 7\n", encoding="utf-8")
+        server.chmod(0o755)
+        run = self._run("--usb", str(self.usb), "--model", "nanbeige-q4",
+                        "--server", str(server), "--backend", "cpu", "--self-test")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("during the self-test", run.stderr + run.stdout)
+        self.assertNotIn("not needed", run.stdout)
+
     def test_nanbeige_cpu_launch_for_a_nuc(self):
         # Any Linux x86_64 box can run the pack: a 2-core NUC uses the CPU
         # backend (no GPU layers) and fewer threads.

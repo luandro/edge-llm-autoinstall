@@ -181,15 +181,15 @@ def main():
                 stop(str(exc))
             # The version could not be proven: fall back to an isolated
             # capability test that proves the model loads and answers.
-            try:
-                print("[k11-run] " + k11_runtime.self_test(
-                    binary, base, group,
-                    extra_args=serve_args(layers) + model_flags(args.model)),
-                    flush=True)
-            except k11_runtime.PreflightError as test_exc:
-                stop(str(test_exc))
+            run_self_test(binary, base, group, layers, args.model)
         else:
-            if args.self_test:
+            if args.self_test and (build is None
+                                   or group not in k11_runtime.MIN_LLAMA_BUILD):
+                # An ungated group has no build to prove: a version number says
+                # nothing about architecture support (Nanbeige), so a requested
+                # self-test always runs the known-answer check.
+                run_self_test(binary, base, group, layers, args.model)
+            elif args.self_test:
                 # Say so rather than silently ignoring the flag.
                 print("[k11-run] --self-test not needed: the version is proven",
                       flush=True)
@@ -243,6 +243,16 @@ def model_flags(model):
         return ["--reasoning-format", "deepseek", "--temp", "0.6",
                 "--top-p", "0.95", "--top-k", "20"]
     return []
+
+
+def run_self_test(binary, base, group, layers, model):
+    """Run the isolated known-answer self-test, or stop on failure."""
+    try:
+        print("[k11-run] " + k11_runtime.self_test(
+            binary, base, group,
+            extra_args=serve_args(layers) + model_flags(model)), flush=True)
+    except k11_runtime.PreflightError as exc:
+        stop(str(exc))
 
 
 def serve_args(layers):

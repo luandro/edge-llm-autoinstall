@@ -30,8 +30,22 @@ or a `--verify-only` check disagree with the pin. Candidate lock fields stay
 The model card asks for a llama.cpp with the `nanbeige` architecture and gives
 no build number, so no minimum build is invented here. An older build refuses
 to load the file (unknown architecture) instead of producing garbage, which is
-why it is not build-gated like Bonsai. Confirm on target with `--preflight`
-and a known-answer smoke test before any measurement.
+why it is not build-gated like Bonsai.
+
+`--preflight` checks the file hash, GGUF header, server binary and flags, but
+it does **not** load the model, so it cannot prove the server knows the
+`nanbeige` architecture. Before any measurement, run the known-answer
+self-test on the target with the same backend flags you will measure. For an
+ungated group it always runs, whatever version the server reports: it starts
+the model on a free loopback port, asks it to reply `OK` with reasoning off,
+and refuses anything else, then stops the whole process group.
+
+```bash
+python3 scripts/serve_k11_pack.py --usb /media/$USER/WORKSHOP --model nanbeige-q6 --self-test
+```
+
+A load failure, a crash, an empty answer or a wrong answer stops the launch
+with a non-zero exit; only a passing run continues to serve.
 
 Publisher settings used by `serve_k11_pack.py`: `--jinja`,
 `--reasoning-format deepseek`, `--temp 0.6 --top-p 0.95 --top-k 20` (reasoning
@@ -63,7 +77,7 @@ matched to the CPU (i5-7260U: 2 cores / 4 threads):
 
 ```bash
 python3 scripts/serve_k11_pack.py --usb /media/$USER/WORKSHOP --model nanbeige-q4 \
-  --backend cpu --threads 4 --context 8192 --preflight
+  --backend cpu --threads 4 --context 8192 --self-test
 python3 scripts/serve_k11_pack.py --usb /media/$USER/WORKSHOP --model nanbeige-q4 \
   --backend cpu --threads 4 --context 8192
 ```
